@@ -24,15 +24,17 @@ This document records the core architectural, mathematical, and protocol decisio
 
 ---
 
-## DD-003: Single Shared Runtime & Hardware Eligibility Gate Across Estimator and Finder
+## DD-003: Single Shared Platform, Runtime & Hardware Eligibility Gate Across Estimator and Finder
 
-- **Date**: 2027-01-01 (Updated after R1 audit P0-01)
+- **Date**: 2027-01-01 (Updated after R1 P0-01 & R2 Item A)
 - **Status**: Accepted & Verified
-- **Problem**: Allowing `findFittingModels` to pick GGUF K-quants on `vllm`/`trt`, `nvfp4` on `ollama`, or unnormalized `q4_0`/`q8_0` KV on `vllm`/`trt` produced recommendations contradicted by `estimateVram`.
+- **Problem**: Allowing `findFittingModels` to pick GGUF K-quants on `vllm`/`trt`, `nvfp4` on `ollama`, unnormalized `q4_0`/`q8_0` KV on `vllm`/`trt`, or TensorRT-LLM / ExLlamaV2 (`trt`) / Blackwell NVFP4 on Apple Silicon (`unified: true`) produced impossible deployment recommendations.
 - **Decision**:
-  1. Share `evaluateRuntimeCompatibility` across `estimateVram`, `buildSizingReport`, and `findFittingModels`.
-  2. In `findFittingModels`, explicitly normalize unsupported KV precision before ranking (`ollama` `fp8` → `q8_0`; `vllm`/`trt` `q8_0`/`q4_0` → `fp8`) with a clear warning, filter EVERY quant ladder and fallback candidate by runtime & hardware compatibility, and re-verify every positive recommendation.
-- **Reopen Trigger**: If Ollama/`llama.cpp` adds native `1.0 B/elem` FP8 KV cache or vLLM adds native GGML block KV support.
+  1. Share `evaluateRuntimeCompatibility` (including platform identity `unified` and hardware capability `supportsNvfp4`) across `estimateVram`, `buildSizingReport`, and `findFittingModels`.
+  2. Reject contradictory `unified: true && supportsNvfp4: true` hardware specs up front (`ValidationError` / `-32602` / CLI exit 1).
+  3. On `unified: true` + `runtime: "trt"`, mark `platformCompatible: false` / `runtimeCompatible: false` with `INCOMPATIBLE_PLATFORM_RUNTIME`, label forward estimates as capacity-only, and return 0 runnable candidates (`tier: "unsupported"`) in `findFittingModels`.
+  4. In `findFittingModels`, explicitly normalize unsupported KV precision before ranking (`ollama` `fp8` → `q8_0`; `vllm`/`trt` `q8_0`/`q4_0` → `fp8`) with a clear warning, filter EVERY quant ladder and fallback candidate by platform, runtime, and hardware eligibility, and re-verify every positive recommendation.
+- **Reopen Trigger**: If Ollama/`llama.cpp` adds native `1.0 B/elem` FP8 KV cache, vLLM adds native GGML block KV support, or TensorRT-LLM adds native Apple Silicon Metal support.
 
 ---
 
@@ -59,13 +61,14 @@ This document records the core architectural, mathematical, and protocol decisio
 
 ---
 
-## DD-006: Strict Pre-Default Validation, Envelope Hardening & Final Wire Budget Encoder
+## DD-006: Strict Pre-Default Raw Validation, Safe-Integer Envelope Hardening & Final Wire Budget Encoder
 
-- **Date**: 2027-01-01 (Updated after R1 audit P1-05, P1-06, P1-07)
+- **Date**: 2027-01-01 (Updated after R1 P1-05..07 & R2 Items B–D)
 - **Status**: Accepted & Verified
-- **Problem**: JS nullish coalescing (`??`) swallowed explicit `null` arguments, `Boolean("false")` coerced strings to `true`, non-string `quant` objects threw `TypeError` (`-32603`), invalid JSON-RPC IDs (`null`, objects) were echoed, and oversized request IDs bypassed the 4 MiB wire budget.
+- **Problem**: Nullish coalescing swallowed explicit `null`, `Boolean("false")` coerced strings to `true`, raw whitespace bypassed published MCP enum/maxLength rules, fractional (`1.5`) or unsafe integer (`9007199254740993`) JSON-RPC IDs lost identity under `JSON.parse`, and missing CLI flag values could silently consume the next flag (`--name --unified`).
 - **Decision**:
-  1. Validate all supplied fields (including inactive architecture/vision branches and unknown keys) strictly before applying defaults or type assertions; throw `ValidationError` mapped to `-32602`.
-  2. Enforce strict JSON-RPC 2.0 / MCP envelope validation: `id` must be a string (`<= 1,024` UTF-8 bytes) or finite number (reject `null`, boolean, object, array IDs with `-32600` and `id: null`), reject non-object `params`, and validate required `initialize` fields (`protocolVersion`, `capabilities`, `clientInfo.{name, version}`).
+  1. Validate all raw untrimmed inputs (including exported helper arguments, full `ModelSpec` metadata/extra keys, inactive architecture/vision branches, and unknown keys) strictly before trimming or defaulting; map failures to `ValidationError` / `-32602`.
+  2. Inspect raw JSON-RPC lines before `JSON.parse` precision loss to reject non-safe-integer numeric IDs (`1.5`, `9007199254740993`), `null`/boolean/object/array IDs, and `> 1,024`-byte string IDs with `-32600` and `id: null`; reject non-object `params` and validate required `initialize` fields.
   3. Enforce the 4 MiB UTF-8 byte ceiling at the single final wire encoder (`enforceWireBudget`) covering every outgoing response, error, and batch, with a fixed `< 1 KiB` fallback frame.
+  4. Reject recognized CLI flags appearing in a value flag's argument slot (`--name --unified` → exit 1; use `--name=--unified` for literal flag-like labels).
 - **Reopen Trigger**: When future MCP protocol revisions change envelope or lifecycle requirements.

@@ -273,20 +273,26 @@ export function validateHardwareInput(input: HardwareInput): {
     throw new ValidationError("INVALID_HARDWARE", "supportsNvfp4 must be a boolean");
   }
 
+  if (unified && supportsNvfp4) {
+    throw new ValidationError(
+      "INVALID_HARDWARE",
+      "Apple Silicon unified memory (unified: true) cannot be combined with NVIDIA Blackwell NVFP4 (supportsNvfp4: true)",
+    );
+  }
+
   let name: string;
   if (rawObj.name !== undefined) {
     if (typeof rawObj.name !== "string") {
       throw new ValidationError("INVALID_HARDWARE", "hardware.name must be a string");
     }
-    const trimmed = rawObj.name.trim();
-    const len = unicodeCodePointLength(trimmed);
-    if (len < 1 || len > 120) {
+    const rawLen = unicodeCodePointLength(rawObj.name);
+    if (rawLen < 1 || rawLen > 120 || rawObj.name.trim().length === 0) {
       throw new ValidationError(
         "INVALID_HARDWARE",
-        "hardware.name must be a non-empty string of at most 120 characters",
+        "hardware.name must be a non-empty string of at most 120 Unicode characters",
       );
     }
-    name = trimmed;
+    name = rawObj.name.trim();
   } else {
     name = unified
       ? `Apple Silicon ${vramGiB} GiB Unified`

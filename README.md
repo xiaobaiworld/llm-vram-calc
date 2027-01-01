@@ -133,9 +133,10 @@ console.log(validateSizingReport(report).valid); // true
 - **Shared core equations**: Weight sizing, GQA/MLA/SWA/hybrid KV cache sizing, runtime overhead presets, and multi-GPU capacity reserves share the same core equations as `vram.shellnav.com`.
 - **Distinct behavior in this package**:
   - `qwen-3-32b` uses its official `32768` native context window (`131072` requires YaRN scaling).
-  - Forward `estimateVram` marks `comfortable` at `>= 15%` headroom and `tight` at `0%..15%`; reverse `findFittingModels` marks `comfortable` at `>= 0.8 GiB && >= 12%` headroom and filters every candidate & fallback by runtime and hardware compatibility.
+  - **Platform & hardware gating**: `unified: true` (Apple Silicon) cannot be combined with `supportsNvfp4: true` (NVIDIA Blackwell) or `gpus > 1`. Evaluating `runtime: "trt"` (TensorRT-LLM / ExLlamaV2) on `unified: true` sets `runtimeCompatible: false` (`INCOMPATIBLE_PLATFORM_RUNTIME`), marks forward estimates as capacity-only, and returns 0 runnable candidates in `findFittingModels`.
+  - Forward `estimateVram` marks `comfortable` at `>= 15%` headroom and `tight` at `0%..15%`; reverse `findFittingModels` marks `comfortable` at `>= 0.8 GiB && >= 12%` headroom and filters every candidate & fallback through the shared platform/runtime/hardware gate.
   - `requiredGpus` searches candidate GPU counts `1..64` using exact multi-GPU reserves at each step, and returns `null` when unified memory cannot fit or `> 64` discrete GPUs would be required.
-  - Structural report validation (`validateSizingReport`) enforces Draft-07 schema rules (calendar-aware RFC 3339 `date-time`, Unicode code point lengths, `additionalProperties: false`) plus three semantic invariants (`activeParamsB <= totalParamsB`, `unified => gpuCount === 1`, `fitsInMemory === (headroomGiB >= 0)`). Structural validity does not re-verify all arithmetic formulas.
+  - Structural report validation (`validateSizingReport`) enforces Draft-07 schema rules (calendar-aware RFC 3339 `date-time` including UTC month-end leap-second bounds, Unicode code point lengths, `additionalProperties: false`) plus three semantic invariants (`activeParamsB <= totalParamsB`, `unified => gpuCount === 1`, `fitsInMemory === (headroomGiB >= 0)`). Structural validity does not re-verify all arithmetic formulas.
 
 ## Local `stdio` MCP Server
 
@@ -188,7 +189,7 @@ Sizing reports (`*.vram-report.json`, `vram-sizing-report.json`) conform to JSON
 
 - Zero runtime dependencies (`"dependencies": {}`).
 - Zero outbound network requests and zero telemetry.
-- Local MCP server performs zero disk writes, validates JSON-RPC envelopes and required `initialize` fields, enforces a 4 MiB wire limit across all outgoing frames (and a 1,024-byte request `id` limit), and returns `-32602` on invalid params, `-32601` on unknown method/tool, and `-32600` on malformed envelopes.
+- Local MCP server performs zero disk writes, validates raw wire parameters, JSON-RPC envelopes (requiring string `<= 1,024` bytes or safe-integer IDs in `[-2^53+1, 2^53-1]`), and required `initialize` fields, enforces a 4 MiB wire limit across all outgoing frames, and returns `-32602` on invalid params, `-32601` on unknown method/tool, and `-32600` on malformed envelopes.
 - See [`PRIVACY.md`](./PRIVACY.md) and [`SECURITY.md`](./SECURITY.md).
 
 ## License

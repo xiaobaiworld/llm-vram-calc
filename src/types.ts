@@ -159,7 +159,7 @@ export interface HardwareInput {
   gpus?: number;
   /** True for Apple Silicon unified memory (applies 75% macOS default wired GPU cap). Defaults to false. */
   unified?: boolean;
-  /** Optional explicit usable memory ratio in (0, 1] (defaults to 0.75 when unified=true, else 1.0). */
+  /** Optional explicit usable memory ratio in [0.1, 1] (defaults to 0.75 when unified=true, else 1.0). */
   usableRatio?: number;
   /** Multi-GPU interconnect topology (defaults to pcie). */
   interconnect?: MultiGpuInterconnect;
@@ -243,6 +243,7 @@ export interface VramBreakdown {
 export interface RuntimeCompatibility {
   runtime: RuntimeId;
   supported: boolean;
+  platformCompatible: boolean;
   quantCompatible: boolean;
   kvCacheCompatible: boolean;
   suggestedKvQuant?: KvQuantId;

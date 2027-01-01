@@ -124,10 +124,10 @@ export function resolveModel(
   if (hasCustom) {
     return buildCustomModelSpec(input.customModel!);
   }
-  if (typeof input.model !== "string" || input.model.trim().length === 0) {
+  if (typeof input.model !== "string" || input.model.length === 0) {
     throw new ValidationError("INVALID_MODEL", "model must be a non-empty string");
   }
-  const found = getModelById(input.model.trim());
+  const found = getModelById(input.model);
   if (!found) {
     throw new ValidationError(
       "UNKNOWN_MODEL",
@@ -288,7 +288,7 @@ export function calculateVramBreakdown(
 }
 
 /**
- * Single shared source of truth for runtime + hardware + quantization + KV precision
+ * Single shared source of truth for platform + runtime + hardware + quantization + KV precision
  * eligibility (shared by estimateVram, buildSizingReport, and findFittingModels).
  */
 export function evaluateRuntimeCompatibility(params: {
@@ -297,12 +297,42 @@ export function evaluateRuntimeCompatibility(params: {
   kvQuant: KvQuantId;
   runtime: RuntimeId;
   supportsNvfp4?: boolean;
+  unified?: boolean;
 }): RuntimeCompatibility {
-  const { model, quant, kvQuant, runtime, supportsNvfp4 } = params;
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    throw new ValidationError("INVALID_INPUT", "params must be an object");
+  }
+  validateModelSpec(params.model);
+  const quant = getQuantById(params.quant).id;
+  const kvQuant = getKvQuantById(params.kvQuant).id;
+  const runtime = getRuntimeById(params.runtime).id;
+  const { model, supportsNvfp4, unified } = params;
+
+  if (supportsNvfp4 !== undefined && typeof supportsNvfp4 !== "boolean") {
+    throw new ValidationError("INVALID_INPUT", "supportsNvfp4 must be a boolean");
+  }
+  if (unified !== undefined && typeof unified !== "boolean") {
+    throw new ValidationError("INVALID_INPUT", "unified must be a boolean");
+  }
+  if (unified === true && supportsNvfp4 === true) {
+    throw new ValidationError(
+      "INVALID_HARDWARE",
+      "Apple Silicon unified memory (unified: true) cannot be combined with NVIDIA Blackwell NVFP4 (supportsNvfp4: true)",
+    );
+  }
+
   const issues: string[] = [];
+  let platformCompatible = true;
   let kvCacheCompatible = true;
   let quantCompatible = true;
   let suggestedKvQuant: KvQuantId | undefined;
+
+  if (unified === true && runtime === "trt") {
+    platformCompatible = false;
+    issues.push(
+      "INCOMPATIBLE_PLATFORM_RUNTIME: TensorRT-LLM / ExLlamaV2 requires NVIDIA CUDA GPUs and is not supported on Apple Silicon unified memory. Use runtime='ollama' on Apple Silicon or evaluate on discrete NVIDIA hardware.",
+    );
+  }
 
   if (runtime === "ollama") {
     if (kvQuant === "fp8") {
@@ -357,7 +387,8 @@ export function evaluateRuntimeCompatibility(params: {
 
   return {
     runtime,
-    supported: quantCompatible && kvCacheCompatible,
+    supported: platformCompatible && quantCompatible && kvCacheCompatible,
+    platformCompatible,
     quantCompatible,
     kvCacheCompatible,
     ...(suggestedKvQuant ? { suggestedKvQuant } : {}),
@@ -384,7 +415,18 @@ export function findRequiredGpus(
   if (typeof totalVramGiB !== "number" || !Number.isFinite(totalVramGiB) || totalVramGiB <= 0) {
     throw new ValidationError("INVALID_INPUT", "totalVramGiB must be a positive finite number");
   }
-  const capLimit = Math.max(1, Math.min(MAX_GPU_COUNT, Math.round(maxCards)));
+  if (
+    typeof maxCards !== "number" ||
+    !Number.isSafeInteger(maxCards) ||
+    maxCards < 1 ||
+    maxCards > MAX_GPU_COUNT
+  ) {
+    throw new ValidationError(
+      "INVALID_INPUT",
+      `maxCards must be a safe integer between 1 and ${MAX_GPU_COUNT}`,
+    );
+  }
+  const capLimit = maxCards;
 
   if (validated.unified) {
     const cap = calculateMultiGpuCapacity(hardware).effectiveUsableGiB;
@@ -547,7 +589,10 @@ export function estimateVram(input: EstimateVramInput): EstimateVramResult {
     kvQuant: kvQuant.id,
     runtime: runtime.id,
     ...(validatedHardware !== undefined
-      ? { supportsNvfp4: validatedHardware.supportsNvfp4 }
+      ? {
+          supportsNvfp4: validatedHardware.supportsNvfp4,
+          unified: validatedHardware.unified,
+        }
       : {}),
   });
 
@@ -566,13 +611,21 @@ export function estimateVram(input: EstimateVramInput): EstimateVramResult {
     warnings.push(issue);
   }
 
-  const hardwareFit =
+  const hardwareFitRaw =
     rawObj.hardware !== undefined
       ? evaluateHardwareFit(rawObj.hardware as HardwareInput, breakdown, {
           batchSize,
           runtime: runtime.id,
         })
       : undefined;
+
+  const hardwareFit =
+    hardwareFitRaw && !runtimeCompatibility.platformCompatible
+      ? {
+          ...hardwareFitRaw,
+          verdictLabel: `${hardwareFitRaw.verdictLabel} (Capacity Only)`,
+        }
+      : hardwareFitRaw;
 
   if (hardwareFit && hardwareFit.requiredGpus === null) {
     if (hardwareFit.capacity.unified) {

@@ -217,13 +217,20 @@ export function findFittingModels(
       ? VLLM_QUANT_LADDER
       : OLLAMA_QUANT_LADDER;
 
+  const platformUnsupported = hw.unified && runtimeId === "trt";
+  if (platformUnsupported) {
+    warnings.push(
+      "INCOMPATIBLE_PLATFORM_RUNTIME: TensorRT-LLM / ExLlamaV2 requires NVIDIA CUDA GPUs and is not supported on Apple Silicon unified memory; returning 0 runnable candidates.",
+    );
+  }
+
   const filteredModels = catalog.filter((m) => modelMatchesUseCase(m, useCase));
 
   const matches: FitModelResult[] = filteredModels.map((model) => {
     const modelVisionOn = Boolean(includeVision && model.vision);
 
     // Build candidate quantization ladder and filter EVERY candidate through the shared
-    // runtime + hardware compatibility gate.
+    // platform + runtime + hardware compatibility gate.
     const rawLadder: readonly QuantId[] =
       model.ollamaDefaultQuant === "mxfp4" ? ["mxfp4"] : baseLadder;
     const eligibleLadder = rawLadder.filter(
@@ -234,6 +241,7 @@ export function findFittingModels(
           kvQuant: effectiveKvQuant,
           runtime: runtimeId,
           supportsNvfp4: hw.supportsNvfp4,
+          unified: hw.unified,
         }).supported,
     );
 
@@ -262,11 +270,13 @@ export function findFittingModels(
         headroomGiB,
         headroomPct,
         tier: "unsupported",
-        tierLabel: "No Supported Candidate",
+        tierLabel: platformUnsupported ? "Unsupported Platform" : "No Supported Candidate",
         exceedsNativeContext: br.exceedsNativeContext,
         estimatedTokPerSec: 0,
         breakdown: br,
-        fitNote: `No runtime-compatible quantization candidate available for ${model.name} on ${runtimeId}.`,
+        fitNote: platformUnsupported
+          ? `Unsupported platform/runtime: TensorRT-LLM / ExLlamaV2 requires NVIDIA CUDA GPUs and cannot run on Apple Silicon unified memory.`
+          : `No runtime-compatible quantization candidate available for ${model.name} on ${runtimeId}.`,
       };
     }
 
@@ -342,9 +352,14 @@ export function findFittingModels(
         kvQuant: effectiveKvQuant,
         runtime: runtimeId,
         supportsNvfp4: hw.supportsNvfp4,
+        unified: hw.unified,
       });
       if (!compat.supported || capacity.effectiveUsableGiB - chosenBreakdown.totalVramGiB < 0) {
-        chosenTier = hw.unified ? "wont_fit" : "offload";
+        chosenTier = !compat.platformCompatible
+          ? "unsupported"
+          : hw.unified
+            ? "wont_fit"
+            : "offload";
       }
     }
 
@@ -373,6 +388,7 @@ export function findFittingModels(
 
     const qDisplay = QUANT_DISPLAY_LABEL[chosenQuant];
     const absGap = normalizeZero(Math.abs(headroomGiB), 1).toFixed(1);
+    const effectiveRatioPct = Math.round(capacity.usableRatio * 100);
     const fitNote =
       chosenTier === "exceeds_native_context"
         ? `Exceeds native context (${nativeCtxK}) — fits memory at ${qDisplay} (+${normalizeZero(headroomGiB, 1).toFixed(1)} GiB), but requires RoPE/YaRN scaling.`
@@ -381,7 +397,7 @@ export function findFittingModels(
           : chosenTier === "tight"
             ? `Fits at ${qDisplay} on ${runtimeId} with slim +${normalizeZero(headroomGiB, 2).toFixed(2)} GiB headroom.`
             : hw.unified
-              ? `Exceeds Apple Silicon 75% wired GPU cap (${capacity.effectiveUsableGiB.toFixed(1)} GiB) by ${absGap} GiB at ${qDisplay}; CPU offload cannot bypass shared UMA.`
+              ? `Exceeds Apple Silicon ${effectiveRatioPct}% wired GPU cap (${capacity.effectiveUsableGiB.toFixed(1)} GiB) by ${absGap} GiB at ${qDisplay}; CPU offload cannot bypass shared UMA.`
               : `Exceeds usable GPU VRAM by ${absGap} GiB at ${qDisplay} on ${runtimeId} — requires partial CPU offload or additional GPUs.`;
 
     return {

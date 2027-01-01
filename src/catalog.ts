@@ -521,6 +521,44 @@ const CUSTOM_MODEL_ALLOWED_KEYS = new Set([
 ]);
 
 const VALID_USE_CASE_TAGS = new Set(["coding", "reasoning", "vision", "edge"]);
+const VALID_MODEL_FAMILIES = new Set(["deepseek", "qwen", "llama", "gemma", "mistral", "other"]);
+
+const MODEL_SPEC_ALLOWED_KEYS = new Set([
+  "id",
+  "name",
+  "shortName",
+  "family",
+  "totalParamsB",
+  "textParamsB",
+  "activeParamsB",
+  "isMoE",
+  "layers",
+  "nHeads",
+  "kvHeads",
+  "headDim",
+  "nativeContext",
+  "kvCacheType",
+  "mlaCompressedDim",
+  "globalAttentionLayers",
+  "slidingWindowTokens",
+  "attentionLayers",
+  "vision",
+  "useCases",
+  "hfRepo",
+  "license",
+  "ollamaTag",
+  "ollamaDefaultQuant",
+  "ollamaArtifactGib",
+  "defaultQuant",
+  "notes",
+]);
+
+const VISION_SPEC_ALLOWED_KEYS = new Set([
+  "mmprojFileGib",
+  "visionActivationGib",
+  "tokensPerImage",
+  "encoderName",
+]);
 
 export function getModelById(id: string): ModelSpec | undefined {
   if (typeof id !== "string") return undefined;
@@ -622,11 +660,59 @@ export function validateModelSpec(model: ModelSpec): void {
   if (typeof model !== "object" || model === null || Array.isArray(model)) {
     throw new ValidationError("INVALID_MODEL_SPEC", "model spec must be an object");
   }
+  const rawObj = model as unknown as Record<string, unknown>;
+  const unknownModelKeys = Object.keys(rawObj).filter((k) => !MODEL_SPEC_ALLOWED_KEYS.has(k));
+  if (unknownModelKeys.length > 0) {
+    throw new ValidationError(
+      "INVALID_MODEL_SPEC",
+      `model spec contains unexpected property(ies): ${unknownModelKeys.join(", ")}`,
+    );
+  }
   if (typeof model.id !== "string" || model.id.trim().length === 0 || unicodeCodePointLength(model.id) > 120) {
     throw new ValidationError("INVALID_MODEL_SPEC", "model.id must be a non-empty string (<= 120 chars)");
   }
   if (typeof model.name !== "string" || model.name.trim().length === 0 || unicodeCodePointLength(model.name) > 160) {
     throw new ValidationError("INVALID_MODEL_SPEC", "model.name must be a non-empty string (<= 160 chars)");
+  }
+  if (
+    typeof model.shortName !== "string" ||
+    model.shortName.trim().length === 0 ||
+    unicodeCodePointLength(model.shortName) > 120
+  ) {
+    throw new ValidationError("INVALID_MODEL_SPEC", "model.shortName must be a non-empty string (<= 120 chars)");
+  }
+  if (typeof model.family !== "string" || !VALID_MODEL_FAMILIES.has(model.family)) {
+    throw new ValidationError(
+      "INVALID_MODEL_SPEC",
+      'model.family must be one of "deepseek", "qwen", "llama", "gemma", "mistral", "other"',
+    );
+  }
+  if (typeof model.notes !== "string" || unicodeCodePointLength(model.notes) > 2000) {
+    throw new ValidationError("INVALID_MODEL_SPEC", "model.notes must be a string (<= 2000 chars)");
+  }
+  if (
+    model.hfRepo !== undefined &&
+    (typeof model.hfRepo !== "string" ||
+      model.hfRepo.trim().length === 0 ||
+      unicodeCodePointLength(model.hfRepo) > 200)
+  ) {
+    throw new ValidationError("INVALID_MODEL_SPEC", "model.hfRepo must be a non-empty string (<= 200 chars)");
+  }
+  if (
+    model.license !== undefined &&
+    (typeof model.license !== "string" ||
+      model.license.trim().length === 0 ||
+      unicodeCodePointLength(model.license) > 120)
+  ) {
+    throw new ValidationError("INVALID_MODEL_SPEC", "model.license must be a non-empty string (<= 120 chars)");
+  }
+  if (
+    model.ollamaTag !== undefined &&
+    (typeof model.ollamaTag !== "string" ||
+      model.ollamaTag.trim().length === 0 ||
+      unicodeCodePointLength(model.ollamaTag) > 120)
+  ) {
+    throw new ValidationError("INVALID_MODEL_SPEC", "model.ollamaTag must be a non-empty string (<= 120 chars)");
   }
 
   const totalParamsB = assertFinitePositive(model.totalParamsB, "model.totalParamsB", 5000);
@@ -684,9 +770,24 @@ export function validateModelSpec(model: ModelSpec): void {
     if (typeof model.vision !== "object" || model.vision === null || Array.isArray(model.vision)) {
       throw new ValidationError("INVALID_MODEL_SPEC", "model.vision must be an object");
     }
+    const rawVision = model.vision as unknown as Record<string, unknown>;
+    const unknownVisionKeys = Object.keys(rawVision).filter((k) => !VISION_SPEC_ALLOWED_KEYS.has(k));
+    if (unknownVisionKeys.length > 0) {
+      throw new ValidationError(
+        "INVALID_MODEL_SPEC",
+        `model.vision contains unexpected property(ies): ${unknownVisionKeys.join(", ")}`,
+      );
+    }
     assertFiniteNonNegative(model.vision.mmprojFileGib, "model.vision.mmprojFileGib", 64);
     assertFiniteNonNegative(model.vision.visionActivationGib, "model.vision.visionActivationGib", 32);
     assertIntInRange(model.vision.tokensPerImage, "model.vision.tokensPerImage", 0, 65536);
+    if (
+      typeof model.vision.encoderName !== "string" ||
+      model.vision.encoderName.trim().length === 0 ||
+      unicodeCodePointLength(model.vision.encoderName) > 120
+    ) {
+      throw new ValidationError("INVALID_MODEL_SPEC", "model.vision.encoderName must be a non-empty string (<= 120 chars)");
+    }
   }
 
   if (model.ollamaArtifactGib !== undefined) {
@@ -835,15 +936,14 @@ export function buildCustomModelSpec(config: CustomModelConfig): ModelSpec {
     if (typeof rawObj.name !== "string") {
       throw new ValidationError("INVALID_MODEL_CONFIG", "customModel.name must be a string");
     }
-    const trimmed = rawObj.name.trim();
-    const len = unicodeCodePointLength(trimmed);
-    if (len < 1 || len > 120) {
+    const rawLen = unicodeCodePointLength(rawObj.name);
+    if (rawLen < 1 || rawLen > 120 || rawObj.name.trim().length === 0) {
       throw new ValidationError(
         "INVALID_MODEL_CONFIG",
-        "customModel.name must be a non-empty string of at most 120 characters",
+        "customModel.name must be a non-empty string of at most 120 Unicode characters",
       );
     }
-    customName = trimmed;
+    customName = rawObj.name.trim();
   } else {
     customName = isMoE
       ? `Custom ${totalParamsB}B MoE (${activeParamsB}B active)`

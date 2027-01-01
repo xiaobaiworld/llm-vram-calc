@@ -257,7 +257,15 @@ function parseFlags(
         if (i + 1 >= args.length) {
           throw new ValidationError("INVALID_CLI_FLAG", `Flag '${key}' requires a value`);
         }
-        value = args[i + 1]!;
+        const next = args[i + 1]!;
+        const nextKey = next.includes("=") ? next.slice(0, next.indexOf("=")) : next;
+        if (VALUE_FLAGS.has(nextKey) || BOOLEAN_FLAGS.has(nextKey)) {
+          throw new ValidationError(
+            "INVALID_CLI_FLAG",
+            `Flag '${key}' requires a value (got flag '${next}'; use '${key}=${next}' to pass a literal flag-like value)`,
+          );
+        }
+        value = next;
         i += 1;
       }
       flags.set(key, value);

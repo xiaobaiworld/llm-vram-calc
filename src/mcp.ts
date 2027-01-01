@@ -358,10 +358,174 @@ export function enforceWireBudget(
   };
 }
 
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+/**
+ * Inspects a valid raw JSON string BEFORE precision-lossy numeric IDs can be reflected:
+ * marks any top-level request (or batch element) whose raw `"id"` value is a non-integer
+ * or out-of-safe-integer numeric literal (e.g. 1.5, 9007199254740993) with NaN so
+ * handleMessage rejects it cleanly with -32600 and id: null.
+ */
+export function sanitizeUnsafeRawNumericIds(rawJson: string, parsed: unknown): void {
+  if (typeof parsed !== "object" || parsed === null) return;
+
+  type Frame =
+    | { kind: "obj"; expectKey: boolean; lastKey: string | null }
+    | { kind: "arr"; index: number };
+
+  const stack: Frame[] = [];
+  const len = rawJson.length;
+  let i = 0;
+
+  const isTargetRequestObject = (): { target: Record<string, unknown> } | null => {
+    if (stack.length === 1 && stack[0]!.kind === "obj" && !Array.isArray(parsed)) {
+      return { target: parsed as Record<string, unknown> };
+    }
+    if (
+      stack.length === 2 &&
+      stack[0]!.kind === "arr" &&
+      stack[1]!.kind === "obj" &&
+      Array.isArray(parsed)
+    ) {
+      const elem = parsed[stack[0]!.index];
+      if (typeof elem === "object" && elem !== null && !Array.isArray(elem)) {
+        return { target: elem as Record<string, unknown> };
+      }
+    }
+    return null;
+  };
+
+  while (i < len) {
+    const ch = rawJson.charCodeAt(i);
+    // Whitespace
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+      i += 1;
+      continue;
+    }
+
+    const top = stack[stack.length - 1];
+
+    if (ch === 123) {
+      // '{'
+      stack.push({ kind: "obj", expectKey: true, lastKey: null });
+      i += 1;
+      continue;
+    }
+    if (ch === 125) {
+      // '}'
+      stack.pop();
+      i += 1;
+      continue;
+    }
+    if (ch === 91) {
+      // '['
+      stack.push({ kind: "arr", index: 0 });
+      i += 1;
+      continue;
+    }
+    if (ch === 93) {
+      // ']'
+      stack.pop();
+      i += 1;
+      continue;
+    }
+    if (ch === 58) {
+      // ':'
+      if (top && top.kind === "obj") {
+        top.expectKey = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === 44) {
+      // ','
+      if (top) {
+        if (top.kind === "obj") {
+          top.expectKey = true;
+          top.lastKey = null;
+        } else {
+          top.index += 1;
+        }
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === 34) {
+      // '"' string token
+      const start = i;
+      i += 1;
+      while (i < len) {
+        const c = rawJson.charCodeAt(i);
+        if (c === 92) {
+          // backslash escape
+          i += 2;
+          continue;
+        }
+        if (c === 34) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (top && top.kind === "obj" && top.expectKey) {
+        const rawKey = rawJson.slice(start, i);
+        top.lastKey = JSON.parse(rawKey) as string;
+      }
+      continue;
+    }
+    // Number token: '-' or '0'..'9'
+    if (ch === 45 || (ch >= 48 && ch <= 57)) {
+      const start = i;
+      i += 1;
+      while (i < len) {
+        const c = rawJson.charCodeAt(i);
+        if (
+          (c >= 48 && c <= 57) ||
+          c === 46 ||
+          c === 101 ||
+          c === 69 ||
+          c === 43 ||
+          c === 45
+        ) {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      if (top && top.kind === "obj" && !top.expectKey && top.lastKey === "id") {
+        const targetInfo = isTargetRequestObject();
+        if (targetInfo) {
+          const numText = rawJson.slice(start, i);
+          let safe = false;
+          if (/^-?\d+$/.test(numText)) {
+            const big = BigInt(numText);
+            safe = big >= MIN_SAFE_BIGINT && big <= MAX_SAFE_BIGINT;
+          }
+          if (!safe) {
+            targetInfo.target.id = Number.NaN;
+          }
+        }
+      }
+      continue;
+    }
+    // Literal (true, false, null)
+    while (i < len) {
+      const c = rawJson.charCodeAt(i);
+      if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90)) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+  }
+}
+
 export interface McpServerInstance {
   getNegotiatedProtocolVersion: () => string | null;
   handleMessage: (raw: unknown) => JsonRpcResponse | null;
   handlePayload: (parsed: unknown) => JsonRpcResponse | JsonRpcResponse[] | null;
+  handleRawLine: (line: string) => { payload: JsonRpcResponse | JsonRpcResponse[] | null; wireLine: string | null };
 }
 
 export function createMcpServer(): McpServerInstance {
@@ -382,14 +546,15 @@ export function createMcpServer(): McpServerInstance {
     if (hasId) {
       const rawId = raw.id;
       const isStr = typeof rawId === "string";
-      const isNum = typeof rawId === "number" && Number.isFinite(rawId);
-      if (!isStr && !isNum) {
+      const isSafeInt = typeof rawId === "number" && Number.isSafeInteger(rawId);
+      if (!isStr && !isSafeInt) {
         return {
           jsonrpc: "2.0",
           id: null,
           error: {
             code: -32600,
-            message: "Invalid Request: id must be a string or finite number (null/object/array/boolean IDs are rejected)",
+            message:
+              "Invalid Request: id must be a string (<= 1024 bytes) or safe integer (null/fractional/unsafe-integer/object/array/boolean IDs are rejected)",
           },
         };
       }
@@ -524,6 +689,29 @@ export function createMcpServer(): McpServerInstance {
       }
 
       case "tools/list": {
+        if (params) {
+          const unknown = Object.keys(params).filter((k) => k !== "cursor");
+          if (unknown.length > 0) {
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: {
+                code: -32602,
+                message: `tools/list: unexpected parameter(s): ${unknown.join(", ")}`,
+              },
+            };
+          }
+          if (params.cursor !== undefined && typeof params.cursor !== "string") {
+            return {
+              jsonrpc: "2.0",
+              id,
+              error: {
+                code: -32602,
+                message: "tools/list: cursor must be a string",
+              },
+            };
+          }
+        }
         return {
           jsonrpc: "2.0",
           id,
@@ -709,10 +897,41 @@ export function createMcpServer(): McpServerInstance {
     return enforceWireBudget(single).payload;
   };
 
+  const handleRawLine = (
+    line: string,
+  ): { payload: JsonRpcResponse | JsonRpcResponse[] | null; wireLine: string | null } => {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      return { payload: null, wireLine: null };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      const parseErr: JsonRpcError = {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" },
+      };
+      const bounded = enforceWireBudget(parseErr);
+      return { payload: bounded.payload, wireLine: bounded.wireLine };
+    }
+
+    sanitizeUnsafeRawNumericIds(trimmed, parsed);
+    const response = handlePayload(parsed);
+    if (response === null) {
+      return { payload: null, wireLine: null };
+    }
+    const bounded = enforceWireBudget(response);
+    return { payload: bounded.payload, wireLine: bounded.wireLine };
+  };
+
   return {
     getNegotiatedProtocolVersion: () => negotiatedProtocolVersion,
     handleMessage,
     handlePayload,
+    handleRawLine,
   };
 }
 
@@ -732,27 +951,9 @@ export function startStdioServer(): void {
   });
 
   rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      return;
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      const parseErr: JsonRpcError = {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error" },
-      };
-      process.stdout.write(enforceWireBudget(parseErr).wireLine);
-      return;
-    }
-
-    const response = server.handlePayload(parsed);
-    if (response !== null) {
-      process.stdout.write(enforceWireBudget(response).wireLine);
+    const { wireLine } = server.handleRawLine(line);
+    if (wireLine !== null) {
+      process.stdout.write(wireLine);
     }
   });
 }

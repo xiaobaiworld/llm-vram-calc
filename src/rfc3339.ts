@@ -59,13 +59,24 @@ export function isValidRfc3339DateTime(value: unknown): value is string {
   if (tzHour < 0 || tzHour > 23 || tzMinute < 0 || tzMinute > 59) return false;
 
   if (second === 60) {
-    // RFC 3339 allows leap second 60 only at 23:59:60 UTC
+    // RFC 3339 section 5.7: leap second 60 is only valid at 23:59:60 UTC
+    // on the last calendar day of a UTC month (after applying timezone offset).
     const offsetMinutes =
       tzSign === undefined
         ? 0
         : (tzSign === "+" ? 1 : -1) * (tzHour * 60 + tzMinute);
-    const utcMinutes = ((hour * 60 + minute - offsetMinutes) % 1440 + 1440) % 1440;
-    return utcMinutes === 23 * 60 + 59;
+    const utcMs = Date.UTC(year, month - 1, day, hour, minute) - offsetMinutes * 60_000;
+    const utcDate = new Date(utcMs);
+    const utcYear = utcDate.getUTCFullYear();
+    const utcMonth = utcDate.getUTCMonth() + 1;
+    const utcDay = utcDate.getUTCDate();
+    const utcHour = utcDate.getUTCHours();
+    const utcMinute = utcDate.getUTCMinutes();
+    return (
+      utcHour === 23 &&
+      utcMinute === 59 &&
+      utcDay === daysInMonth(utcYear, utcMonth)
+    );
   }
 
   return second >= 0 && second <= 59;
