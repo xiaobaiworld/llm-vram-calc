@@ -41,6 +41,15 @@ export const MAX_CONTEXT_LENGTH = 10_000_000;
 export const MIN_BATCH_SIZE = 1;
 export const MAX_BATCH_SIZE = 64;
 
+const RUNTIME_COMPAT_ALLOWED_KEYS = new Set([
+  "model",
+  "runtime",
+  "quant",
+  "kvQuant",
+  "unified",
+  "supportsNvfp4",
+]);
+
 const ESTIMATE_ALLOWED_KEYS = new Set([
   "model",
   "customModel",
@@ -302,6 +311,11 @@ export function evaluateRuntimeCompatibility(params: {
   if (typeof params !== "object" || params === null || Array.isArray(params)) {
     throw new ValidationError("INVALID_INPUT", "params must be an object");
   }
+  assertAllowedTopLevelKeys(
+    params as unknown as Record<string, unknown>,
+    RUNTIME_COMPAT_ALLOWED_KEYS,
+    "evaluateRuntimeCompatibility",
+  );
   validateModelSpec(params.model);
   const quant = getQuantById(params.quant).id;
   const kvQuant = getKvQuantById(params.kvQuant).id;

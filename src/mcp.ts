@@ -607,6 +607,19 @@ export function createMcpServer(): McpServerInstance {
     const id = validId;
     const params = hasParams ? (raw.params as Record<string, unknown>) : undefined;
 
+    if (
+      params &&
+      Object.prototype.hasOwnProperty.call(params, "_meta") &&
+      params._meta !== undefined &&
+      !isPlainObject(params._meta)
+    ) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: "Invalid params: _meta must be an object" },
+      };
+    }
+
     switch (raw.method) {
       case "initialize": {
         if (!params) {
@@ -690,7 +703,7 @@ export function createMcpServer(): McpServerInstance {
 
       case "tools/list": {
         if (params) {
-          const unknown = Object.keys(params).filter((k) => k !== "cursor");
+          const unknown = Object.keys(params).filter((k) => k !== "cursor" && k !== "_meta");
           if (unknown.length > 0) {
             return {
               jsonrpc: "2.0",
@@ -727,6 +740,19 @@ export function createMcpServer(): McpServerInstance {
             jsonrpc: "2.0",
             id,
             error: { code: -32602, message: "Missing required parameter: name" },
+          };
+        }
+        const unknownCallKeys = Object.keys(params).filter(
+          (k) => k !== "name" && k !== "arguments" && k !== "_meta",
+        );
+        if (unknownCallKeys.length > 0) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: `tools/call: unexpected parameter(s): ${unknownCallKeys.join(", ")}`,
+            },
           };
         }
         const toolName = params.name;
