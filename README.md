@@ -1,5 +1,7 @@
 # llm-vram-calc
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-xiaobaiworld-llm-vram-calc-93695545/badge.svg)](https://www.tensorblock.co/mcp/servers/github-xiaobaiworld-llm-vram-calc-93695545)
+
 Zero-dependency TypeScript library, CLI, and local `stdio` MCP server for deterministic LLM GPU VRAM estimation, hardware-first model selection, and SchemaStore-ready sizing reports (`*.vram-report.json`).
 
 For the interactive web calculator with extended hardware tables, GGUF inspection, and side-by-side comparisons, see **[vram.shellnav.com](https://vram.shellnav.com)**. For measured hardware benchmark data, see **[xiaobaiworld/llm-vram-benchmarks](https://github.com/xiaobaiworld/llm-vram-benchmarks)**.
