@@ -1,0 +1,341 @@
+import {
+  ValidationError,
+  type EffectiveMemoryBreakdown,
+  type HardwareInput,
+  type MultiGpuInterconnect,
+} from "./types.js";
+
+export const CUSTOM_VRAM_MIN_GIB = 4;
+export const CUSTOM_VRAM_MAX_GIB = 512;
+export const MAX_VRAM_PER_CARD_GIB = 16384;
+export const MAX_GPU_COUNT = 64;
+export const APPLE_SILICON_USABLE_RATIO = 0.75;
+
+/**
+ * Normalizes IEEE-754 negative zero (-0) to canonical +0 and optionally rounds cleanly
+ * so outputs never display "-0.0%" or "-0.00 GiB".
+ */
+export function normalizeZero(value: number, decimals?: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const rounded = decimals !== undefined ? Number(value.toFixed(decimals)) : value;
+  return Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
+}
+
+export function formatGiB(gib: number, decimals = 2): string {
+  const clean = normalizeZero(gib, decimals);
+  return `${clean.toFixed(decimals)} GiB`;
+}
+
+export function formatPercent(pct: number, decimals = 1): string {
+  const clean = normalizeZero(pct, decimals);
+  return `${clean.toFixed(decimals)}%`;
+}
+
+export interface CustomVramValidationResult {
+  valid: boolean;
+  value?: number;
+  error?: string;
+}
+
+/**
+ * Strict validator for integer custom VRAM presets in [4, 512] GiB (matching vram-calculator).
+ * Rejects NaN, Infinity, <= 0, decimals, empty strings, and out-of-range values.
+ */
+export function validateCustomVramInput(
+  raw: string | number | null | undefined,
+): CustomVramValidationResult {
+  if (raw === null || raw === undefined) {
+    return {
+      valid: false,
+      error: `Enter a VRAM value between ${CUSTOM_VRAM_MIN_GIB} and ${CUSTOM_VRAM_MAX_GIB} GiB.`,
+    };
+  }
+  if (typeof raw === "number" && !Number.isFinite(raw)) {
+    return {
+      valid: false,
+      error: `VRAM must be a finite whole number between ${CUSTOM_VRAM_MIN_GIB} and ${CUSTOM_VRAM_MAX_GIB} GiB.`,
+    };
+  }
+  const str = String(raw).trim();
+  if (str.length === 0) {
+    return {
+      valid: false,
+      error: `Enter a VRAM value between ${CUSTOM_VRAM_MIN_GIB} and ${CUSTOM_VRAM_MAX_GIB} GiB.`,
+    };
+  }
+  if (!/^\d+$/.test(str)) {
+    return {
+      valid: false,
+      error: `VRAM must be a whole number between ${CUSTOM_VRAM_MIN_GIB} and ${CUSTOM_VRAM_MAX_GIB} GiB.`,
+    };
+  }
+  const parsed = Number(str);
+  if (
+    !Number.isFinite(parsed) ||
+    parsed < CUSTOM_VRAM_MIN_GIB ||
+    parsed > CUSTOM_VRAM_MAX_GIB
+  ) {
+    return {
+      valid: false,
+      error: `VRAM must be between ${CUSTOM_VRAM_MIN_GIB} and ${CUSTOM_VRAM_MAX_GIB} GiB.`,
+    };
+  }
+  return { valid: true, value: parsed };
+}
+
+export function estimateDefaultBandwidthGBs(
+  vramPerCardGiB: number,
+  gpuCount: number,
+  unified: boolean,
+): number {
+  if (unified) {
+    if (vramPerCardGiB >= 192) return 819;
+    if (vramPerCardGiB >= 64) return 546;
+    if (vramPerCardGiB >= 36) return 410;
+    if (vramPerCardGiB >= 24) return 273;
+    return 120;
+  }
+  const perCard =
+    vramPerCardGiB >= 140
+      ? 4800
+      : vramPerCardGiB >= 80
+        ? 2039
+        : vramPerCardGiB >= 48
+          ? 864
+          : vramPerCardGiB >= 32
+            ? 1792
+            : vramPerCardGiB >= 24
+              ? 1008
+              : vramPerCardGiB >= 16
+                ? 672
+                : vramPerCardGiB >= 12
+                  ? 360
+                  : 272;
+  return perCard * gpuCount;
+}
+
+/**
+ * Validates HardwareInput strictly, rejecting NaN, Infinity, <= 0, non-finite numbers,
+ * invalid gpuCount, or multi-GPU combined with Apple Silicon unified memory.
+ */
+export function validateHardwareInput(input: HardwareInput): {
+  vramPerCardGiB: number;
+  gpuCount: number;
+  unified: boolean;
+  usableRatio: number;
+  interconnect: MultiGpuInterconnect;
+  multiGpuEfficiency?: number;
+  bandwidthGBs: number;
+  supportsNvfp4: boolean;
+  name: string;
+} {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    throw new ValidationError("INVALID_HARDWARE", "hardware must be an object");
+  }
+
+  const { vramGiB } = input;
+  if (
+    typeof vramGiB !== "number" ||
+    !Number.isFinite(vramGiB) ||
+    vramGiB <= 0 ||
+    vramGiB > MAX_VRAM_PER_CARD_GIB
+  ) {
+    throw new ValidationError(
+      "INVALID_VRAM",
+      `vramGiB must be a finite number in (0, ${MAX_VRAM_PER_CARD_GIB}]`,
+    );
+  }
+
+  const unified = input.unified ?? false;
+  if (typeof unified !== "boolean") {
+    throw new ValidationError("INVALID_HARDWARE", "unified must be a boolean");
+  }
+
+  const gpuCount = input.gpus ?? 1;
+  if (
+    typeof gpuCount !== "number" ||
+    !Number.isFinite(gpuCount) ||
+    !Number.isInteger(gpuCount) ||
+    gpuCount < 1 ||
+    gpuCount > MAX_GPU_COUNT
+  ) {
+    throw new ValidationError(
+      "INVALID_GPU_COUNT",
+      `gpus must be an integer between 1 and ${MAX_GPU_COUNT}`,
+    );
+  }
+
+  if (unified && gpuCount > 1) {
+    throw new ValidationError(
+      "INVALID_HARDWARE",
+      "Unified memory (Apple Silicon) does not support multi-GPU sharding (gpus must be 1)",
+    );
+  }
+
+  const usableRatio = input.usableRatio ?? (unified ? APPLE_SILICON_USABLE_RATIO : 1.0);
+  if (
+    typeof usableRatio !== "number" ||
+    !Number.isFinite(usableRatio) ||
+    usableRatio <= 0 ||
+    usableRatio > 1.0
+  ) {
+    throw new ValidationError(
+      "INVALID_USABLE_RATIO",
+      "usableRatio must be a finite number in (0, 1]",
+    );
+  }
+
+  const interconnect: MultiGpuInterconnect = input.interconnect ?? "pcie";
+  if (
+    interconnect !== "pcie" &&
+    interconnect !== "nvlink" &&
+    interconnect !== "rdma"
+  ) {
+    throw new ValidationError(
+      "INVALID_INTERCONNECT",
+      'interconnect must be one of "pcie", "nvlink", "rdma"',
+    );
+  }
+
+  if (input.multiGpuEfficiency !== undefined) {
+    if (
+      typeof input.multiGpuEfficiency !== "number" ||
+      !Number.isFinite(input.multiGpuEfficiency) ||
+      input.multiGpuEfficiency <= 0 ||
+      input.multiGpuEfficiency > 1.0
+    ) {
+      throw new ValidationError(
+        "INVALID_HARDWARE",
+        "multiGpuEfficiency must be a finite number in (0, 1]",
+      );
+    }
+  }
+
+  let bandwidthGBs: number;
+  if (input.bandwidthGBs !== undefined) {
+    if (
+      typeof input.bandwidthGBs !== "number" ||
+      !Number.isFinite(input.bandwidthGBs) ||
+      input.bandwidthGBs <= 0 ||
+      input.bandwidthGBs > 1_000_000
+    ) {
+      throw new ValidationError(
+        "INVALID_HARDWARE",
+        "bandwidthGBs must be a positive finite number",
+      );
+    }
+    bandwidthGBs = input.bandwidthGBs;
+  } else {
+    bandwidthGBs = estimateDefaultBandwidthGBs(vramGiB, gpuCount, unified);
+  }
+
+  const supportsNvfp4 = Boolean(input.supportsNvfp4);
+  const name =
+    typeof input.name === "string" && input.name.trim().length > 0
+      ? input.name.trim().slice(0, 120)
+      : unified
+        ? `Apple Silicon ${vramGiB} GiB Unified`
+        : gpuCount > 1
+          ? `${gpuCount}x ${vramGiB} GiB GPU (${vramGiB * gpuCount} GiB)`
+          : `${vramGiB} GiB GPU`;
+
+  return {
+    vramPerCardGiB: vramGiB,
+    gpuCount,
+    unified,
+    usableRatio,
+    interconnect,
+    ...(input.multiGpuEfficiency !== undefined
+      ? { multiGpuEfficiency: input.multiGpuEfficiency }
+      : {}),
+    bandwidthGBs,
+    supportsNvfp4,
+    name,
+  };
+}
+
+/**
+ * Single source of truth for single-GPU, Apple Silicon unified memory, and multi-GPU capacity
+ * (exact parity with vram-calculator):
+ * 1. Applies platform usable ratio (0.75 Apple Silicon wired cap, 1.0 discrete GPU, or explicit ratio).
+ * 2. For multi-GPU (gpus > 1), deducts per-extra-card CUDA/NCCL communicator contexts
+ *    (PCIe 0.55 GiB, NVLink 0.65 GiB, RDMA 0.85 GiB) plus replicated tensor/sharding buffer
+ *    (2% per extra card, capped at 10%).
+ * 3. For single GPU (gpus === 1), multiGpuOverheadGiB is strictly 0.
+ */
+export function calculateMultiGpuCapacity(
+  input: HardwareInput,
+): EffectiveMemoryBreakdown {
+  const hw = validateHardwareInput(input);
+  const rawTotalGiB = normalizeZero(hw.vramPerCardGiB * hw.gpuCount);
+  const rawUsableGiB = normalizeZero(rawTotalGiB * hw.usableRatio);
+
+  if (hw.gpuCount <= 1) {
+    return {
+      gpuCount: 1,
+      vramPerCardGiB: normalizeZero(hw.vramPerCardGiB),
+      rawTotalGiB,
+      usableRatio: hw.usableRatio,
+      rawUsableGiB,
+      multiGpuOverheadGiB: 0,
+      effectiveUsableGiB: rawUsableGiB,
+      bandwidthEfficiency: 1.0,
+      interconnect: hw.interconnect,
+      unified: hw.unified,
+    };
+  }
+
+  const perExtraCardCommGiB =
+    hw.interconnect === "rdma"
+      ? 0.85
+      : hw.interconnect === "nvlink"
+        ? 0.65
+        : 0.55;
+  const commReserveGiB = (hw.gpuCount - 1) * perExtraCardCommGiB;
+  const shardingBufferRatio = Math.min(0.1, (hw.gpuCount - 1) * 0.02);
+  const shardingOverheadGiB = rawUsableGiB * shardingBufferRatio;
+  const multiGpuOverheadGiB = normalizeZero(
+    commReserveGiB + shardingOverheadGiB,
+    2,
+  );
+  const effectiveUsableGiB = Math.max(
+    0.5,
+    normalizeZero(rawUsableGiB - multiGpuOverheadGiB, 2),
+  );
+
+  const defaultEfficiency =
+    hw.interconnect === "nvlink"
+      ? hw.gpuCount <= 2
+        ? 0.88
+        : hw.gpuCount <= 4
+          ? 0.85
+          : 0.8
+      : hw.interconnect === "rdma"
+        ? 0.78
+        : hw.gpuCount <= 2
+          ? 0.78
+          : hw.gpuCount <= 4
+            ? 0.68
+            : 0.6;
+
+  return {
+    gpuCount: hw.gpuCount,
+    vramPerCardGiB: normalizeZero(hw.vramPerCardGiB),
+    rawTotalGiB,
+    usableRatio: hw.usableRatio,
+    rawUsableGiB,
+    multiGpuOverheadGiB,
+    effectiveUsableGiB,
+    bandwidthEfficiency: hw.multiGpuEfficiency ?? defaultEfficiency,
+    interconnect: hw.interconnect,
+    unified: hw.unified,
+  };
+}
+
+/**
+ * Convenience single-source accessor returning effective usable VRAM in binary GiB
+ * for any validated HardwareInput (rejects NaN / Infinity / <= 0 / invalid configs).
+ */
+export function getEffectiveHardwareMemoryGiB(input: HardwareInput): number {
+  return calculateMultiGpuCapacity(input).effectiveUsableGiB;
+}

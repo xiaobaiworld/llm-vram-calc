@@ -1,0 +1,79 @@
+{
+  "name": "llm-vram-calc",
+  "version": "0.1.0",
+  "description": "Zero-dependency LLM VRAM estimator, hardware-first reverse model finder, CLI, and local stdio MCP server with SchemaStore-ready sizing reports.",
+  "license": "MIT",
+  "author": "xiaobaiworld",
+  "homepage": "https://vram.shellnav.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiaobaiworld/llm-vram-calc.git"
+  },
+  "bugs": {
+    "url": "https://github.com/xiaobaiworld/llm-vram-calc/issues"
+  },
+  "keywords": [
+    "llm",
+    "vram",
+    "gpu",
+    "memory",
+    "calculator",
+    "gguf",
+    "kv-cache",
+    "gqa",
+    "ollama",
+    "vllm",
+    "llama-cpp",
+    "apple-silicon",
+    "mcp",
+    "mcp-server",
+    "stdio",
+    "typescript"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "import": "./dist/mcp.js"
+    },
+    "./schemas/vram-sizing-report.schema.json": "./schemas/vram-sizing-report.schema.json"
+  },
+  "bin": {
+    "llm-vram-calc": "./bin/llm-vram-calc.js",
+    "llm-vram-calc-mcp": "./dist/mcp.js"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "schemas",
+    "examples",
+    "README.md",
+    "LICENSE",
+    "PRIVACY.md",
+    "SECURITY.md"
+  ],
+  "dependencies": {},
+  "scripts": {
+    "clean": "rm -rf dist dist-test",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "build": "rm -rf dist && tsc && chmod +x bin/llm-vram-calc.js dist/mcp.js dist/cli.js",
+    "test": "npm run build && rm -rf dist-test && tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
+    "pack:check": "node -e 'const { execSync } = require(\"node:child_process\"); const deps = JSON.parse(execSync(\"npm ls --omit=dev --json\", { encoding: \"utf8\" })).dependencies || {}; if (Object.keys(deps).length !== 0) { throw new Error(\"Expected 0 runtime dependencies\"); } const [pkg] = JSON.parse(execSync(\"npm pack --dry-run --json\", { encoding: \"utf8\" })); const paths = pkg.files.map((f) => f.path).sort(); const allowed = (p) => p === \"LICENSE\" || p === \"README.md\" || p === \"PRIVACY.md\" || p === \"SECURITY.md\" || p === \"package.json\" || p === \"bin/llm-vram-calc.js\" || p === \"schemas/vram-sizing-report.schema.json\" || p === \"examples/sample.vram-report.json\" || (p.startsWith(\"dist/\") && (p.endsWith(\".js\") || p.endsWith(\".d.ts\"))); const bad = paths.filter((p) => !allowed(p)); if (bad.length > 0) { throw new Error(\"Unexpected files in tarball: \" + bad.join(\", \")); } if (pkg.size > 65536) { throw new Error(\"Tarball exceeds 64 KiB budget: \" + pkg.size); } console.log(JSON.stringify({ name: pkg.name, version: pkg.version, size: pkg.size, unpackedSize: pkg.unpackedSize, entryCount: pkg.entryCount, runtimeDeps: 0 }));'"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "ajv": "^8.21.0",
+    "ajv-formats": "^3.0.1",
+    "typescript": "^7.1.2"
+  }
+}
