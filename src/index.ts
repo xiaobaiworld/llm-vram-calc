@@ -10,13 +10,16 @@ export {
   getQuantById,
   getKvQuantById,
   getRuntimeById,
+  validateModelSpec,
   buildCustomModelSpec,
 } from "./catalog.js";
 
 export {
   CUSTOM_VRAM_MIN_GIB,
   CUSTOM_VRAM_MAX_GIB,
+  MIN_VRAM_PER_CARD_GIB,
   MAX_VRAM_PER_CARD_GIB,
+  MIN_USABLE_RATIO,
   MAX_GPU_COUNT,
   APPLE_SILICON_USABLE_RATIO,
   normalizeZero,
@@ -45,6 +48,11 @@ export {
 } from "./calculator.js";
 
 export { findFittingModels } from "./finder.js";
+
+export {
+  isValidRfc3339DateTime,
+  unicodeCodePointLength,
+} from "./rfc3339.js";
 
 export {
   validateSizingReport,

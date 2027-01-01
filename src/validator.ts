@@ -3,15 +3,14 @@ import {
   VALID_QUANT_IDS,
   VALID_RUNTIME_IDS,
 } from "./catalog.js";
+import { MIN_USABLE_RATIO, MIN_VRAM_PER_CARD_GIB } from "./hardware.js";
+import { isValidRfc3339DateTime, unicodeCodePointLength } from "./rfc3339.js";
 import type { VramSizingReport } from "./types.js";
 
 export interface ReportValidationResult {
   valid: boolean;
   errors: string[];
 }
-
-const ISO_DATE_TIME_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 const VALID_KV_ARCH = new Set(["gqa", "mla", "swa", "hybrid"]);
 const VALID_INTERCONNECT = new Set(["pcie", "nvlink", "rdma"]);
@@ -126,8 +125,13 @@ function checkString(
   maxLen: number,
   errors: string[],
 ): boolean {
-  if (typeof val !== "string" || val.length < minLen || val.length > maxLen) {
+  if (typeof val !== "string") {
     errors.push(`${path}: must be a string with length in [${minLen}, ${maxLen}]`);
+    return false;
+  }
+  const len = unicodeCodePointLength(val);
+  if (len < minLen || len > maxLen) {
+    errors.push(`${path}: must have Unicode code point length in [${minLen}, ${maxLen}]`);
     return false;
   }
   return true;
@@ -184,8 +188,10 @@ function checkEnum(
 }
 
 /**
- * Zero-dependency strict structural & semantic validator matching
- * schemas/vram-sizing-report.schema.json (JSON Schema Draft-07).
+ * Zero-dependency strict structural validator matching schemas/vram-sizing-report.schema.json
+ * (JSON Schema Draft-07, RFC 3339 date-time, Unicode code point lengths), plus extra
+ * semantic invariants (activeParamsB <= totalParamsB, unified => gpuCount === 1,
+ * fitsInMemory === (headroomGiB >= 0)).
  */
 export function validateSizingReport(data: unknown): ReportValidationResult {
   const errors: string[] = [];
@@ -202,12 +208,8 @@ export function validateSizingReport(data: unknown): ReportValidationResult {
   if (data.tool !== "llm-vram-calc") {
     errors.push('$.tool: must equal "llm-vram-calc"');
   }
-  if (
-    typeof data.generatedAt !== "string" ||
-    !ISO_DATE_TIME_RE.test(data.generatedAt) ||
-    Number.isNaN(Date.parse(data.generatedAt))
-  ) {
-    errors.push("$.generatedAt: must be a valid ISO 8601 date-time string");
+  if (!isValidRfc3339DateTime(data.generatedAt)) {
+    errors.push("$.generatedAt: must be a valid RFC 3339 date-time string");
   }
 
   // model
@@ -259,10 +261,15 @@ export function validateSizingReport(data: unknown): ReportValidationResult {
     const h = data.hardware;
     checkExtraKeys(h, HARDWARE_KEYS, "$.hardware", errors);
     checkString(h.name, "$.hardware.name", 1, 160, errors);
-    checkNumber(h.vramPerCardGiB, "$.hardware.vramPerCardGiB", { exclusiveMin: 0, max: 16384 }, errors);
+    checkNumber(
+      h.vramPerCardGiB,
+      "$.hardware.vramPerCardGiB",
+      { min: MIN_VRAM_PER_CARD_GIB, max: 16384 },
+      errors,
+    );
     checkNumber(h.gpuCount, "$.hardware.gpuCount", { min: 1, max: 64, integer: true }, errors);
     checkBoolean(h.unified, "$.hardware.unified", errors);
-    checkNumber(h.usableRatio, "$.hardware.usableRatio", { exclusiveMin: 0, max: 1 }, errors);
+    checkNumber(h.usableRatio, "$.hardware.usableRatio", { min: MIN_USABLE_RATIO, max: 1 }, errors);
     checkEnum(h.interconnect, VALID_INTERCONNECT, "$.hardware.interconnect", errors);
     checkNumber(h.rawTotalGiB, "$.hardware.rawTotalGiB", { exclusiveMin: 0 }, errors);
     checkNumber(h.multiGpuOverheadGiB, "$.hardware.multiGpuOverheadGiB", { min: 0 }, errors);
@@ -308,7 +315,14 @@ export function validateSizingReport(data: unknown): ReportValidationResult {
     checkBoolean(e.fitsInMemory, "$.evaluation.fitsInMemory", errors);
     checkNumber(e.headroomGiB, "$.evaluation.headroomGiB", {}, errors);
     checkNumber(e.headroomPct, "$.evaluation.headroomPct", {}, errors);
-    checkNumber(e.requiredGpus, "$.evaluation.requiredGpus", { min: 1, max: 65, integer: true }, errors);
+    if (e.requiredGpus !== null) {
+      checkNumber(
+        e.requiredGpus,
+        "$.evaluation.requiredGpus",
+        { min: 1, max: 64, integer: true },
+        errors,
+      );
+    }
     checkNumber(e.estimatedTokPerSec, "$.evaluation.estimatedTokPerSec", { min: 0 }, errors);
     checkNumber(e.aggregateTokPerSec, "$.evaluation.aggregateTokPerSec", { min: 0 }, errors);
     checkBoolean(e.runtimeCompatible, "$.evaluation.runtimeCompatible", errors);
@@ -332,7 +346,7 @@ export function validateSizingReport(data: unknown): ReportValidationResult {
   } else {
     for (let i = 0; i < data.warnings.length; i += 1) {
       const w = data.warnings[i];
-      if (typeof w !== "string" || w.length === 0) {
+      if (typeof w !== "string" || unicodeCodePointLength(w) === 0) {
         errors.push(`$.warnings[${i}]: must be a non-empty string`);
       }
     }

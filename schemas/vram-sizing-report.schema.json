@@ -244,7 +244,7 @@
         },
         "vramPerCardGiB": {
           "type": "number",
-          "exclusiveMinimum": 0,
+          "minimum": 0.25,
           "maximum": 16384
         },
         "gpuCount": {
@@ -257,7 +257,7 @@
         },
         "usableRatio": {
           "type": "number",
-          "exclusiveMinimum": 0,
+          "minimum": 0.1,
           "maximum": 1
         },
         "interconnect": {
@@ -405,9 +405,10 @@
           "type": "number"
         },
         "requiredGpus": {
-          "type": "integer",
+          "type": ["integer", "null"],
           "minimum": 1,
-          "maximum": 65
+          "maximum": 64,
+          "description": "Minimum number of identical GPUs (1..64) required after multi-GPU reserves, or null if infeasible on unified memory or requiring more than 64 GPUs."
         },
         "estimatedTokPerSec": {
           "type": "number",
@@ -444,7 +445,7 @@
         "nHeads": 64,
         "kvHeads": 8,
         "headDim": 128,
-        "nativeContext": 131072,
+        "nativeContext": 32768,
         "kvCacheType": "gqa",
         "hasVision": false,
         "hfRepo": "Qwen/Qwen3-32B"

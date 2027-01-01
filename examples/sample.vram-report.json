@@ -12,7 +12,7 @@
     "nHeads": 64,
     "kvHeads": 8,
     "headDim": 128,
-    "nativeContext": 131072,
+    "nativeContext": 32768,
     "kvCacheType": "gqa",
     "hasVision": false,
     "hfRepo": "Qwen/Qwen3-32B"

@@ -5,12 +5,15 @@ import {
   getQuantById,
   getRuntimeById,
   STARTER_MODELS,
+  validateModelSpec,
 } from "./catalog.js";
 import {
   calculateMultiGpuCapacity,
+  MAX_GPU_COUNT,
   normalizeZero,
   validateHardwareInput,
 } from "./hardware.js";
+import { isValidRfc3339DateTime } from "./rfc3339.js";
 import {
   ValidationError,
   type EstimateVramInput,
@@ -38,8 +41,36 @@ export const MAX_CONTEXT_LENGTH = 10_000_000;
 export const MIN_BATCH_SIZE = 1;
 export const MAX_BATCH_SIZE = 64;
 
-function validateContextLength(value: number | undefined): number {
-  const ctx = value ?? 8192;
+const ESTIMATE_ALLOWED_KEYS = new Set([
+  "model",
+  "customModel",
+  "quant",
+  "contextLength",
+  "kvQuant",
+  "batchSize",
+  "runtime",
+  "includeVision",
+  "hardware",
+]);
+
+const REPORT_ALLOWED_KEYS = new Set([
+  ...ESTIMATE_ALLOWED_KEYS,
+  "generatedAt",
+]);
+
+const GGUF_ONLY_QUANTS: ReadonlySet<QuantId> = new Set([
+  "q8_0",
+  "q6_k",
+  "q5_k_m",
+  "q4_k_m",
+  "q4_0",
+  "fp4",
+  "q3_k_m",
+  "q2_k",
+]);
+
+function validateContextLength(value: unknown): number {
+  const ctx = value === undefined ? 8192 : value;
   if (
     typeof ctx !== "number" ||
     !Number.isFinite(ctx) ||
@@ -55,8 +86,8 @@ function validateContextLength(value: number | undefined): number {
   return ctx;
 }
 
-function validateBatchSize(value: number | undefined): number {
-  const batch = value ?? 1;
+function validateBatchSize(value: unknown): number {
+  const batch = value === undefined ? 1 : value;
   if (
     typeof batch !== "number" ||
     !Number.isFinite(batch) ||
@@ -107,7 +138,7 @@ export function resolveModel(
 }
 
 /**
- * Core VRAM breakdown calculation (exact formula parity with vram-calculator).
+ * Core VRAM breakdown calculation (shared formula parity with vram-calculator).
  */
 export function calculateVramBreakdown(
   model: ModelSpec,
@@ -120,11 +151,16 @@ export function calculateVramBreakdown(
     includeVision?: boolean;
   },
 ): VramBreakdown {
+  validateModelSpec(model);
   const quant = getQuantById(options.quant);
   const kvQuant = getKvQuantById(options.kvQuant);
   const runtime = getRuntimeById(options.runtime);
   const contextLength = validateContextLength(options.contextLength);
   const batchSize = validateBatchSize(options.batchSize);
+
+  if (options.includeVision !== undefined && typeof options.includeVision !== "boolean") {
+    throw new ValidationError("INVALID_INPUT", "includeVision must be a boolean");
+  }
 
   const bytesPerWeight = quant.bitsPerWeight / 8;
 
@@ -252,16 +288,17 @@ export function calculateVramBreakdown(
 }
 
 /**
- * Evaluates runtime compatibility between selected runtime, weight quantization, and KV precision
- * matching vram-calculator Codex R2 P0-B gating (no silent FP8 <-> GGML Q8_0 substitution).
+ * Single shared source of truth for runtime + hardware + quantization + KV precision
+ * eligibility (shared by estimateVram, buildSizingReport, and findFittingModels).
  */
 export function evaluateRuntimeCompatibility(params: {
   model: ModelSpec;
   quant: QuantId;
   kvQuant: KvQuantId;
   runtime: RuntimeId;
+  supportsNvfp4?: boolean;
 }): RuntimeCompatibility {
-  const { model, quant, kvQuant, runtime } = params;
+  const { model, quant, kvQuant, runtime, supportsNvfp4 } = params;
   const issues: string[] = [];
   let kvCacheCompatible = true;
   let quantCompatible = true;
@@ -300,20 +337,20 @@ export function evaluateRuntimeCompatibility(params: {
         `INCOMPATIBLE_RUNTIME_KV_QUANT: ${runtime} does not natively support GGML ${kvQuant.toUpperCase()} KV cache. Use kvQuant='fp8' or 'fp16' for ${runtime}, or switch runtime to 'ollama'.`,
       );
     }
-    const ggufOnlyQuants: ReadonlySet<QuantId> = new Set([
-      "q8_0",
-      "q6_k",
-      "q5_k_m",
-      "q4_k_m",
-      "q4_0",
-      "fp4",
-      "q3_k_m",
-      "q2_k",
-    ]);
-    if (ggufOnlyQuants.has(quant)) {
+    if (GGUF_ONLY_QUANTS.has(quant)) {
       quantCompatible = false;
       issues.push(
         `INCOMPATIBLE_RUNTIME_WEIGHT_QUANT: ${runtime} cannot auto-quantize BF16 Hugging Face checkpoints to GGUF ${quant.toUpperCase()}; use fp16, bf16, fp8, or nvfp4 for ${runtime}, or switch runtime to 'ollama'.`,
+      );
+    } else if (quant === "mxfp4" && model.ollamaDefaultQuant !== "mxfp4" && model.id !== "custom") {
+      quantCompatible = false;
+      issues.push(
+        `INCOMPATIBLE_RUNTIME_WEIGHT_QUANT: '${model.id}' does not ship a native MXFP4 checkpoint for ${runtime}; use fp16, bf16, fp8, or nvfp4.`,
+      );
+    } else if (quant === "nvfp4" && supportsNvfp4 === false) {
+      quantCompatible = false;
+      issues.push(
+        `INCOMPATIBLE_HARDWARE_WEIGHT_QUANT: NVFP4 requires NVIDIA Blackwell hardware (supportsNvfp4: true).`,
       );
     }
   }
@@ -329,29 +366,32 @@ export function evaluateRuntimeCompatibility(params: {
 }
 
 /**
- * Computes minimum GPU cards required for a hardware profile, accounting for
- * realistic multi-GPU NCCL/CUDA communicator & sharding reserves.
+ * Computes the exact minimum number of identical GPUs (1..64) required to fit totalVramGiB
+ * by recomputing effectiveUsableGiB(n) for every candidate count n = 1..maxCards with the
+ * exact same per-GPU VRAM, interconnect, and usableRatio (never linear extrapolation).
+ *
+ * Returns:
+ * - For unified memory (Apple Silicon UMA): 1 if it fits on the single UMA host, else null.
+ * - For discrete GPUs: minimum n in [1, maxCards] such that effectiveUsableGiB(n) >= totalVramGiB
+ *   (and effectiveUsableGiB(n-1) < totalVramGiB for n > 1), or null if >maxCards GPUs are needed.
  */
 export function findRequiredGpus(
   hardware: HardwareInput,
   totalVramGiB: number,
-  maxCards = 8,
-): number {
+  maxCards = MAX_GPU_COUNT,
+): number | null {
   const validated = validateHardwareInput(hardware);
-  const currentCapacity = calculateMultiGpuCapacity(hardware);
-  if (totalVramGiB <= currentCapacity.effectiveUsableGiB) {
-    return validated.gpuCount;
+  if (typeof totalVramGiB !== "number" || !Number.isFinite(totalVramGiB) || totalVramGiB <= 0) {
+    throw new ValidationError("INVALID_INPUT", "totalVramGiB must be a positive finite number");
   }
+  const capLimit = Math.max(1, Math.min(MAX_GPU_COUNT, Math.round(maxCards)));
+
   if (validated.unified) {
-    return Math.max(1, Math.ceil(totalVramGiB / currentCapacity.effectiveUsableGiB));
+    const cap = calculateMultiGpuCapacity(hardware).effectiveUsableGiB;
+    return totalVramGiB <= cap ? 1 : null;
   }
-  if (validated.gpuCount > 1) {
-    return Math.max(
-      validated.gpuCount,
-      Math.ceil(totalVramGiB / (currentCapacity.effectiveUsableGiB / validated.gpuCount)),
-    );
-  }
-  for (let n = 2; n <= maxCards; n += 1) {
+
+  for (let n = 1; n <= capLimit; n += 1) {
     const cap = calculateMultiGpuCapacity({
       vramGiB: validated.vramPerCardGiB,
       gpus: n,
@@ -359,9 +399,11 @@ export function findRequiredGpus(
       usableRatio: validated.usableRatio,
       interconnect: validated.interconnect,
     }).effectiveUsableGiB;
-    if (cap >= totalVramGiB) return n;
+    if (cap >= totalVramGiB) {
+      return n;
+    }
   }
-  return maxCards + 1;
+  return null;
 }
 
 export function evaluateHardwareFit(
@@ -377,7 +419,7 @@ export function evaluateHardwareFit(
   const usableGiB = capacity.effectiveUsableGiB;
   const headroomGiB = normalizeZero(usableGiB - breakdown.totalVramGiB);
   const headroomPct = normalizeZero((headroomGiB / usableGiB) * 100);
-  const requiredGpus = findRequiredGpus(hardware, breakdown.totalVramGiB, 8);
+  const requiredGpus = findRequiredGpus(hardware, breakdown.totalVramGiB, MAX_GPU_COUNT);
 
   let verdict: FitVerdict;
   let verdictLabel: string;
@@ -392,12 +434,20 @@ export function evaluateHardwareFit(
     // Apple Silicon UMA: CPU offload cannot bypass the shared 75% wired GPU pool.
     verdict = "wont_fit";
     verdictLabel = "Won't Fit";
-  } else if (validated.gpuCount === 1 && requiredGpus >= 2 && requiredGpus <= 8) {
+  } else if (
+    validated.gpuCount === 1 &&
+    requiredGpus !== null &&
+    requiredGpus >= 2 &&
+    requiredGpus <= 8
+  ) {
     verdict = "offload";
     verdictLabel = `Offload / ${requiredGpus}x GPU`;
   } else if (validated.gpuCount > 1 && breakdown.totalVramGiB <= usableGiB * 2) {
     verdict = "offload";
-    verdictLabel = "Offload Required";
+    verdictLabel =
+      requiredGpus !== null
+        ? `Offload / ${requiredGpus}x GPU`
+        : "Offload Required";
   } else {
     verdict = "wont_fit";
     verdictLabel = "Won't Fit";
@@ -438,6 +488,20 @@ export function evaluateHardwareFit(
   };
 }
 
+function assertAllowedTopLevelKeys(
+  raw: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  fnName: string,
+): void {
+  const unknown = Object.keys(raw).filter((k) => !allowed.has(k));
+  if (unknown.length > 0) {
+    throw new ValidationError(
+      "INVALID_INPUT",
+      `${fnName}: unexpected property(ies): ${unknown.join(", ")}`,
+    );
+  }
+}
+
 /**
  * High-level VRAM estimator for starter or custom models with optional hardware fit evaluation.
  */
@@ -445,36 +509,46 @@ export function estimateVram(input: EstimateVramInput): EstimateVramResult {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
     throw new ValidationError("INVALID_INPUT", "Input must be an object");
   }
+  const rawObj = input as unknown as Record<string, unknown>;
+  assertAllowedTopLevelKeys(rawObj, ESTIMATE_ALLOWED_KEYS, "estimateVram");
 
   const model = resolveModel(input);
-  const quantId: QuantId = input.quant ?? model.defaultQuant;
-  const quant = getQuantById(quantId);
-  const kvQuantId: KvQuantId = input.kvQuant ?? "fp16";
-  const kvQuant = getKvQuantById(kvQuantId);
-  const runtimeId: RuntimeId = input.runtime ?? "ollama";
-  getRuntimeById(runtimeId);
-  const contextLength = validateContextLength(input.contextLength);
-  const batchSize = validateBatchSize(input.batchSize);
+  const quantIdRaw = rawObj.quant === undefined ? model.defaultQuant : rawObj.quant;
+  const quant = getQuantById(quantIdRaw as QuantId);
+  const kvQuantIdRaw = rawObj.kvQuant === undefined ? "fp16" : rawObj.kvQuant;
+  const kvQuant = getKvQuantById(kvQuantIdRaw as KvQuantId);
+  const runtimeIdRaw = rawObj.runtime === undefined ? "ollama" : rawObj.runtime;
+  const runtime = getRuntimeById(runtimeIdRaw as RuntimeId);
+  const contextLength = validateContextLength(rawObj.contextLength);
+  const batchSize = validateBatchSize(rawObj.batchSize);
 
-  if (input.includeVision !== undefined && typeof input.includeVision !== "boolean") {
+  if (rawObj.includeVision !== undefined && typeof rawObj.includeVision !== "boolean") {
     throw new ValidationError("INVALID_INPUT", "includeVision must be a boolean");
   }
-  const includeVision = Boolean(input.includeVision);
+  const includeVision = rawObj.includeVision === true;
+
+  const validatedHardware =
+    rawObj.hardware !== undefined
+      ? validateHardwareInput(rawObj.hardware as HardwareInput)
+      : undefined;
 
   const breakdown = calculateVramBreakdown(model, {
-    quant: quantId,
+    quant: quant.id,
     contextLength,
-    kvQuant: kvQuantId,
+    kvQuant: kvQuant.id,
     batchSize,
-    runtime: runtimeId,
+    runtime: runtime.id,
     includeVision,
   });
 
   const runtimeCompatibility = evaluateRuntimeCompatibility({
     model,
-    quant: quantId,
-    kvQuant: kvQuantId,
-    runtime: runtimeId,
+    quant: quant.id,
+    kvQuant: kvQuant.id,
+    runtime: runtime.id,
+    ...(validatedHardware !== undefined
+      ? { supportsNvfp4: validatedHardware.supportsNvfp4 }
+      : {}),
   });
 
   const warnings: string[] = [];
@@ -492,12 +566,25 @@ export function estimateVram(input: EstimateVramInput): EstimateVramResult {
     warnings.push(issue);
   }
 
-  const hardwareFit = input.hardware
-    ? evaluateHardwareFit(input.hardware, breakdown, {
-        batchSize,
-        runtime: runtimeId,
-      })
-    : undefined;
+  const hardwareFit =
+    rawObj.hardware !== undefined
+      ? evaluateHardwareFit(rawObj.hardware as HardwareInput, breakdown, {
+          batchSize,
+          runtime: runtime.id,
+        })
+      : undefined;
+
+  if (hardwareFit && hardwareFit.requiredGpus === null) {
+    if (hardwareFit.capacity.unified) {
+      warnings.push(
+        `UMA_CAPACITY_EXCEEDED: Required memory (${breakdown.totalVramGiB.toFixed(2)} GiB) exceeds single-host unified memory cap (${hardwareFit.capacity.effectiveUsableGiB.toFixed(2)} GiB); multi-GPU scaling is unavailable for unified memory.`,
+      );
+    } else {
+      warnings.push(
+        `REQUIRED_GPUS_EXCEEDS_LIMIT: Required memory (${breakdown.totalVramGiB.toFixed(2)} GiB) exceeds maximum ${MAX_GPU_COUNT}-GPU effective capacity for ${hardwareFit.capacity.vramPerCardGiB} GiB cards.`,
+      );
+    }
+  }
 
   return {
     model: {
@@ -516,13 +603,13 @@ export function estimateVram(input: EstimateVramInput): EstimateVramResult {
       ...(model.hfRepo ? { hfRepo: model.hfRepo } : {}),
     },
     config: {
-      quant: quantId,
+      quant: quant.id,
       bitsPerWeight: quant.bitsPerWeight,
       contextLength,
-      kvQuant: kvQuantId,
+      kvQuant: kvQuant.id,
       kvBytesPerElement: kvQuant.bytesPerElement,
       batchSize,
-      runtime: runtimeId,
+      runtime: runtime.id,
       includeVision: breakdown.visionEnabled,
     },
     breakdown,
@@ -533,40 +620,75 @@ export function estimateVram(input: EstimateVramInput): EstimateVramResult {
 }
 
 /**
+ * Rounds headroomGiB to 4 decimals without ever rounding a negative deficit up to 0
+ * (guarantees fitsInMemory === (headroomGiB >= 0) across producer, Draft-07 schema, and validator).
+ */
+function roundReportHeadroomGiB(rawHeadroom: number): number {
+  const rounded = normalizeZero(rawHeadroom, 4);
+  if (rawHeadroom < 0 && rounded >= 0) {
+    return -0.0001;
+  }
+  return rounded;
+}
+
+/**
  * Generates a SchemaStore-conformant VRAM sizing report (*.vram-report.json).
  */
 export function buildSizingReport(
   input: EstimateVramInput & { hardware: HardwareInput; generatedAt?: string },
 ): VramSizingReport {
-  if (!input.hardware) {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    throw new ValidationError("INVALID_INPUT", "Input must be an object");
+  }
+  const rawObj = input as unknown as Record<string, unknown>;
+  assertAllowedTopLevelKeys(rawObj, REPORT_ALLOWED_KEYS, "buildSizingReport");
+
+  if (rawObj.hardware === undefined) {
     throw new ValidationError(
       "MISSING_HARDWARE",
       "buildSizingReport requires a 'hardware' specification.",
     );
   }
 
-  const result = estimateVram(input);
+  let generatedAt: string;
+  if (rawObj.generatedAt !== undefined) {
+    if (!isValidRfc3339DateTime(rawObj.generatedAt)) {
+      throw new ValidationError(
+        "INVALID_TIMESTAMP",
+        "generatedAt must be a valid RFC 3339 date-time string (e.g. 2026-12-31T12:00:00.000Z)",
+      );
+    }
+    generatedAt = rawObj.generatedAt;
+  } else {
+    generatedAt = new Date().toISOString();
+  }
+
+  const estimateInput: EstimateVramInput = {
+    ...(rawObj.model !== undefined ? { model: rawObj.model as string } : {}),
+    ...(rawObj.customModel !== undefined
+      ? { customModel: rawObj.customModel as EstimateVramInput["customModel"] }
+      : {}),
+    ...(rawObj.quant !== undefined ? { quant: rawObj.quant as QuantId } : {}),
+    ...(rawObj.contextLength !== undefined
+      ? { contextLength: rawObj.contextLength as number }
+      : {}),
+    ...(rawObj.kvQuant !== undefined ? { kvQuant: rawObj.kvQuant as KvQuantId } : {}),
+    ...(rawObj.batchSize !== undefined ? { batchSize: rawObj.batchSize as number } : {}),
+    ...(rawObj.runtime !== undefined ? { runtime: rawObj.runtime as RuntimeId } : {}),
+    ...(rawObj.includeVision !== undefined
+      ? { includeVision: rawObj.includeVision as boolean }
+      : {}),
+    hardware: rawObj.hardware as HardwareInput,
+  };
+
+  const result = estimateVram(estimateInput);
   const hw = result.hardwareFit!;
-
-  const generatedAt =
-    input.generatedAt !== undefined
-      ? (() => {
-          if (
-            typeof input.generatedAt !== "string" ||
-            Number.isNaN(Date.parse(input.generatedAt))
-          ) {
-            throw new ValidationError(
-              "INVALID_TIMESTAMP",
-              "generatedAt must be a valid ISO 8601 date-time string",
-            );
-          }
-          return input.generatedAt;
-        })()
-      : new Date().toISOString();
-
   const b = result.breakdown;
   const r2 = (v: number) => normalizeZero(v, 2);
   const r4 = (v: number) => normalizeZero(v, 4);
+
+  const headroomGiB = roundReportHeadroomGiB(hw.headroomGiB);
+  const fitsInMemory = hw.headroomGiB >= 0;
 
   return {
     schemaVersion: "1.0.0",
@@ -581,9 +703,9 @@ export function buildSizingReport(
       unified: hw.capacity.unified,
       usableRatio: hw.capacity.usableRatio,
       interconnect: hw.capacity.interconnect,
-      rawTotalGiB: r2(hw.capacity.rawTotalGiB),
+      rawTotalGiB: r4(hw.capacity.rawTotalGiB),
       multiGpuOverheadGiB: r2(hw.capacity.multiGpuOverheadGiB),
-      effectiveUsableGiB: r2(hw.capacity.effectiveUsableGiB),
+      effectiveUsableGiB: r4(hw.capacity.effectiveUsableGiB),
     },
     breakdown: {
       modelWeightsGiB: r4(b.modelWeightsGiB),
@@ -607,8 +729,8 @@ export function buildSizingReport(
     evaluation: {
       verdict: hw.verdict,
       verdictLabel: hw.verdictLabel,
-      fitsInMemory: hw.headroomGiB >= 0,
-      headroomGiB: r4(hw.headroomGiB),
+      fitsInMemory,
+      headroomGiB,
       headroomPct: r2(hw.headroomPct),
       requiredGpus: hw.requiredGpus,
       estimatedTokPerSec: r2(hw.estimatedTokPerSec),

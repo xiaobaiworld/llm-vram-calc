@@ -1,3 +1,4 @@
+import { unicodeCodePointLength } from "./rfc3339.js";
 import {
   ValidationError,
   type CustomModelConfig,
@@ -11,7 +12,7 @@ import {
 } from "./types.js";
 
 /**
- * Lean starter catalog of 12 flagship Hugging Face config.json verified open-weight models.
+ * Lean starter catalog of 12 flagship Hugging Face verified open-weight models.
  * Covers dense, MoE, hybrid Sliding Window Attention (SWA), multimodal vision (mmproj),
  * and native MXFP4 architectures.
  */
@@ -72,7 +73,7 @@ export const STARTER_MODELS: readonly ModelSpec[] = [
     nHeads: 64,
     kvHeads: 8,
     headDim: 128,
-    nativeContext: 131072,
+    nativeContext: 32768,
     kvCacheType: "gqa",
     useCases: ["reasoning", "coding"],
     hfRepo: "Qwen/Qwen3-32B",
@@ -80,7 +81,7 @@ export const STARTER_MODELS: readonly ModelSpec[] = [
     ollamaTag: "qwen3:32b",
     defaultQuant: "q4_k_m",
     notes:
-      "High-efficiency 32.8B dense workhorse (64L, 8 KV heads). Fits 24 GiB GPUs at 8K–16K Q4_K_M or 32 GiB at 32K–64K.",
+      "32.8B dense model (64L, 8 KV heads, 32K native context; 131K requires YaRN scaling). Fits a 24 GiB GPU tightly at Q4_K_M with 8K FP16 KV (22.01 GiB; 16K FP16 KV is 24.01 GiB and needs Q8_0 KV or >24 GiB) and 32 GiB GPUs up to 32K context.",
   },
   {
     id: "qwen-3-30b-a3b",
@@ -102,7 +103,7 @@ export const STARTER_MODELS: readonly ModelSpec[] = [
     ollamaTag: "qwen3:30b-a3b",
     defaultQuant: "q4_k_m",
     notes:
-      "30.5B total MoE with 3.3B active parameters per token (48L, 4 KV heads). Needs ~20 GiB VRAM at Q4_K_M while decoding at 3B-class bandwidth speed.",
+      "30.5B total MoE with 3.3B active parameters per token (48L, 4 KV heads, 32K native context). Needs ~20 GiB VRAM at Q4_K_M while decoding at 3B-class bandwidth speed.",
   },
   {
     id: "qwen2.5-vl-7b",
@@ -152,7 +153,7 @@ export const STARTER_MODELS: readonly ModelSpec[] = [
     ollamaTag: "deepseek-r1:32b",
     defaultQuant: "q4_k_m",
     notes:
-      "Popular local reasoning distill (32.8B dense, 64L, 8 KV heads). Fits a 24 GiB GPU at Q4_K_M with 8K context.",
+      "Popular local reasoning distill (32.8B dense, 64L, 8 KV heads). Fits a 24 GiB GPU tightly at Q4_K_M with 8K context (22.01 GiB).",
   },
   {
     id: "gemma-3-27b",
@@ -498,38 +499,80 @@ export const VALID_QUANT_IDS: ReadonlySet<string> = new Set(QUANT_OPTIONS.map((q
 export const VALID_KV_QUANT_IDS: ReadonlySet<string> = new Set(KV_QUANT_OPTIONS.map((k) => k.id));
 export const VALID_RUNTIME_IDS: ReadonlySet<string> = new Set(RUNTIME_PRESETS.map((r) => r.id));
 
+const CUSTOM_MODEL_ALLOWED_KEYS = new Set([
+  "name",
+  "paramsB",
+  "textParamsB",
+  "activeParamsB",
+  "nLayers",
+  "nHeads",
+  "nKvHeads",
+  "headDim",
+  "nativeContext",
+  "visionMmprojGiB",
+  "visionActivationGiB",
+  "tokensPerImage",
+  "defaultQuant",
+  "kvCacheType",
+  "mlaCompressedDim",
+  "globalAttentionLayers",
+  "slidingWindowTokens",
+  "attentionLayers",
+]);
+
+const VALID_USE_CASE_TAGS = new Set(["coding", "reasoning", "vision", "edge"]);
+
 export function getModelById(id: string): ModelSpec | undefined {
+  if (typeof id !== "string") return undefined;
   return MODEL_MAP.get(id);
 }
 
 export function getQuantById(id: QuantId): QuantOption {
+  if (typeof id !== "string") {
+    throw new ValidationError(
+      "INVALID_QUANT",
+      `quant must be a string. Supported values: ${QUANT_OPTIONS.map((q) => q.id).join(", ")}.`,
+    );
+  }
   const found = QUANT_MAP.get(id);
   if (!found) {
     throw new ValidationError(
       "INVALID_QUANT",
-      `Unsupported quantization '${String(id)}'. Supported values: ${QUANT_OPTIONS.map((q) => q.id).join(", ")}.`,
+      `Unsupported quantization '${id}'. Supported values: ${QUANT_OPTIONS.map((q) => q.id).join(", ")}.`,
     );
   }
   return found;
 }
 
 export function getKvQuantById(id: KvQuantId): KvQuantOption {
+  if (typeof id !== "string") {
+    throw new ValidationError(
+      "INVALID_KV_QUANT",
+      `kvQuant must be a string. Supported values: ${KV_QUANT_OPTIONS.map((k) => k.id).join(", ")}.`,
+    );
+  }
   const found = KV_QUANT_MAP.get(id);
   if (!found) {
     throw new ValidationError(
       "INVALID_KV_QUANT",
-      `Unsupported KV cache quantization '${String(id)}'. Supported values: ${KV_QUANT_OPTIONS.map((k) => k.id).join(", ")}.`,
+      `Unsupported KV cache quantization '${id}'. Supported values: ${KV_QUANT_OPTIONS.map((k) => k.id).join(", ")}.`,
     );
   }
   return found;
 }
 
 export function getRuntimeById(id: RuntimeId): RuntimePreset {
+  if (typeof id !== "string") {
+    throw new ValidationError(
+      "INVALID_RUNTIME",
+      `runtime must be a string. Supported values: ${RUNTIME_PRESETS.map((r) => r.id).join(", ")}.`,
+    );
+  }
   const found = RUNTIME_MAP.get(id);
   if (!found) {
     throw new ValidationError(
       "INVALID_RUNTIME",
-      `Unsupported runtime '${String(id)}'. Supported values: ${RUNTIME_PRESETS.map((r) => r.id).join(", ")}.`,
+      `Unsupported runtime '${id}'. Supported values: ${RUNTIME_PRESETS.map((r) => r.id).join(", ")}.`,
     );
   }
   return found;
@@ -545,7 +588,17 @@ function assertFinitePositive(value: unknown, field: string, max: number): numbe
   return value;
 }
 
-function assertPositiveInt(value: unknown, field: string, min: number, max: number): number {
+function assertFiniteNonNegative(value: unknown, field: string, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > max) {
+    throw new ValidationError(
+      "INVALID_MODEL_CONFIG",
+      `${field} must be a finite number in [0, ${max}]`,
+    );
+  }
+  return value;
+}
+
+function assertIntInRange(value: unknown, field: string, min: number, max: number): number {
   if (
     typeof value !== "number" ||
     !Number.isFinite(value) ||
@@ -562,56 +615,160 @@ function assertPositiveInt(value: unknown, field: string, min: number, max: numb
 }
 
 /**
+ * Strictly validates any ModelSpec (including caller-supplied overrides in findFittingModels
+ * or direct calls to calculateVramBreakdown) before any arithmetic executes.
+ */
+export function validateModelSpec(model: ModelSpec): void {
+  if (typeof model !== "object" || model === null || Array.isArray(model)) {
+    throw new ValidationError("INVALID_MODEL_SPEC", "model spec must be an object");
+  }
+  if (typeof model.id !== "string" || model.id.trim().length === 0 || unicodeCodePointLength(model.id) > 120) {
+    throw new ValidationError("INVALID_MODEL_SPEC", "model.id must be a non-empty string (<= 120 chars)");
+  }
+  if (typeof model.name !== "string" || model.name.trim().length === 0 || unicodeCodePointLength(model.name) > 160) {
+    throw new ValidationError("INVALID_MODEL_SPEC", "model.name must be a non-empty string (<= 160 chars)");
+  }
+
+  const totalParamsB = assertFinitePositive(model.totalParamsB, "model.totalParamsB", 5000);
+  if (model.textParamsB !== undefined) {
+    assertFinitePositive(model.textParamsB, "model.textParamsB", totalParamsB);
+  }
+  assertFinitePositive(model.activeParamsB, "model.activeParamsB", totalParamsB);
+  if (typeof model.isMoE !== "boolean") {
+    throw new ValidationError("INVALID_MODEL_SPEC", "model.isMoE must be a boolean");
+  }
+
+  const layers = assertIntInRange(model.layers, "model.layers", 1, 512);
+  const kvHeads = assertIntInRange(model.kvHeads, "model.kvHeads", 1, 512);
+  assertIntInRange(model.nHeads, "model.nHeads", kvHeads, 512);
+  assertIntInRange(model.headDim, "model.headDim", 16, 1024);
+  assertIntInRange(model.nativeContext, "model.nativeContext", 256, 10_000_000);
+
+  if (
+    model.kvCacheType !== "gqa" &&
+    model.kvCacheType !== "mla" &&
+    model.kvCacheType !== "swa" &&
+    model.kvCacheType !== "hybrid"
+  ) {
+    throw new ValidationError(
+      "INVALID_MODEL_SPEC",
+      'model.kvCacheType must be one of "gqa", "mla", "swa", "hybrid"',
+    );
+  }
+
+  if (model.kvCacheType === "mla") {
+    assertIntInRange(model.mlaCompressedDim, "model.mlaCompressedDim", 16, 16384);
+  } else if (model.mlaCompressedDim !== undefined) {
+    assertIntInRange(model.mlaCompressedDim, "model.mlaCompressedDim", 16, 16384);
+  }
+
+  if (model.kvCacheType === "swa") {
+    assertIntInRange(model.globalAttentionLayers, "model.globalAttentionLayers", 0, layers);
+    assertIntInRange(model.slidingWindowTokens, "model.slidingWindowTokens", 64, 10_000_000);
+  } else {
+    if (model.globalAttentionLayers !== undefined) {
+      assertIntInRange(model.globalAttentionLayers, "model.globalAttentionLayers", 0, layers);
+    }
+    if (model.slidingWindowTokens !== undefined) {
+      assertIntInRange(model.slidingWindowTokens, "model.slidingWindowTokens", 64, 10_000_000);
+    }
+  }
+
+  if (model.kvCacheType === "hybrid") {
+    assertIntInRange(model.attentionLayers, "model.attentionLayers", 1, layers);
+  } else if (model.attentionLayers !== undefined) {
+    assertIntInRange(model.attentionLayers, "model.attentionLayers", 1, layers);
+  }
+
+  if (model.vision !== undefined) {
+    if (typeof model.vision !== "object" || model.vision === null || Array.isArray(model.vision)) {
+      throw new ValidationError("INVALID_MODEL_SPEC", "model.vision must be an object");
+    }
+    assertFiniteNonNegative(model.vision.mmprojFileGib, "model.vision.mmprojFileGib", 64);
+    assertFiniteNonNegative(model.vision.visionActivationGib, "model.vision.visionActivationGib", 32);
+    assertIntInRange(model.vision.tokensPerImage, "model.vision.tokensPerImage", 0, 65536);
+  }
+
+  if (model.ollamaArtifactGib !== undefined) {
+    assertFinitePositive(model.ollamaArtifactGib, "model.ollamaArtifactGib", 5000);
+  }
+  if (model.ollamaDefaultQuant !== undefined) {
+    getQuantById(model.ollamaDefaultQuant);
+  }
+  getQuantById(model.defaultQuant);
+
+  if (
+    !Array.isArray(model.useCases) ||
+    !model.useCases.every((u) => typeof u === "string" && VALID_USE_CASE_TAGS.has(u))
+  ) {
+    throw new ValidationError("INVALID_MODEL_SPEC", "model.useCases must be an array of valid use-case tags");
+  }
+}
+
+/**
  * Strictly validates and constructs a ModelSpec from an arbitrary custom model config.
- * Rejects NaN, Infinity, <= 0, non-integers where integers are required, and contradictory fields.
+ * Validates EVERY supplied field (including inactive architecture/vision fields) before defaults.
  */
 export function buildCustomModelSpec(config: CustomModelConfig): ModelSpec {
   if (typeof config !== "object" || config === null || Array.isArray(config)) {
     throw new ValidationError("INVALID_MODEL_CONFIG", "customModel must be an object");
   }
 
-  const totalParamsB = assertFinitePositive(config.paramsB, "paramsB", 5000);
+  const rawObj = config as unknown as Record<string, unknown>;
+  const unknownKeys = Object.keys(rawObj).filter((k) => !CUSTOM_MODEL_ALLOWED_KEYS.has(k));
+  if (unknownKeys.length > 0) {
+    throw new ValidationError(
+      "INVALID_MODEL_CONFIG",
+      `customModel contains unexpected property(ies): ${unknownKeys.join(", ")}`,
+    );
+  }
+
+  const totalParamsB = assertFinitePositive(rawObj.paramsB, "paramsB", 5000);
   const textParamsB =
-    config.textParamsB !== undefined
-      ? assertFinitePositive(config.textParamsB, "textParamsB", totalParamsB)
+    rawObj.textParamsB !== undefined
+      ? assertFinitePositive(rawObj.textParamsB, "textParamsB", totalParamsB)
       : undefined;
   const activeParamsB =
-    config.activeParamsB !== undefined
-      ? assertFinitePositive(config.activeParamsB, "activeParamsB", totalParamsB)
+    rawObj.activeParamsB !== undefined
+      ? assertFinitePositive(rawObj.activeParamsB, "activeParamsB", totalParamsB)
       : totalParamsB;
 
-  const layers = assertPositiveInt(config.nLayers, "nLayers", 1, 512);
-  const kvHeads = assertPositiveInt(config.nKvHeads, "nKvHeads", 1, 512);
+  const layers = assertIntInRange(rawObj.nLayers, "nLayers", 1, 512);
+  const kvHeads = assertIntInRange(rawObj.nKvHeads, "nKvHeads", 1, 512);
   const nHeads =
-    config.nHeads !== undefined
-      ? assertPositiveInt(config.nHeads, "nHeads", kvHeads, 512)
+    rawObj.nHeads !== undefined
+      ? assertIntInRange(rawObj.nHeads, "nHeads", kvHeads, 512)
       : kvHeads;
-  const headDim = assertPositiveInt(config.headDim, "headDim", 16, 1024);
+  const headDim = assertIntInRange(rawObj.headDim, "headDim", 16, 1024);
   const nativeContext =
-    config.nativeContext !== undefined
-      ? assertPositiveInt(config.nativeContext, "nativeContext", 256, 10_000_000)
+    rawObj.nativeContext !== undefined
+      ? assertIntInRange(rawObj.nativeContext, "nativeContext", 256, 10_000_000)
       : 131072;
 
-  const defaultQuant: QuantId = config.defaultQuant ?? "q4_k_m";
-  getQuantById(defaultQuant);
+  const defaultQuantRaw =
+    rawObj.defaultQuant === undefined ? "q4_k_m" : rawObj.defaultQuant;
+  const defaultQuant = getQuantById(defaultQuantRaw as QuantId).id;
 
-  const kvCacheType = config.kvCacheType ?? "gqa";
+  const kvCacheTypeRaw =
+    rawObj.kvCacheType === undefined ? "gqa" : rawObj.kvCacheType;
   if (
-    kvCacheType !== "gqa" &&
-    kvCacheType !== "mla" &&
-    kvCacheType !== "swa" &&
-    kvCacheType !== "hybrid"
+    kvCacheTypeRaw !== "gqa" &&
+    kvCacheTypeRaw !== "mla" &&
+    kvCacheTypeRaw !== "swa" &&
+    kvCacheTypeRaw !== "hybrid"
   ) {
     throw new ValidationError(
       "INVALID_MODEL_CONFIG",
       'kvCacheType must be one of "gqa", "mla", "swa", "hybrid"',
     );
   }
+  const kvCacheType = kvCacheTypeRaw;
 
+  // Validate all optional architecture fields whenever supplied (even on inactive branches).
   let mlaCompressedDim: number | undefined;
-  if (kvCacheType === "mla") {
-    mlaCompressedDim = assertPositiveInt(
-      config.mlaCompressedDim,
+  if (rawObj.mlaCompressedDim !== undefined || kvCacheType === "mla") {
+    mlaCompressedDim = assertIntInRange(
+      rawObj.mlaCompressedDim,
       "mlaCompressedDim",
       16,
       16384,
@@ -619,83 +776,79 @@ export function buildCustomModelSpec(config: CustomModelConfig): ModelSpec {
   }
 
   let globalAttentionLayers: number | undefined;
-  let slidingWindowTokens: number | undefined;
-  if (kvCacheType === "swa") {
-    globalAttentionLayers = assertPositiveInt(
-      config.globalAttentionLayers,
+  if (rawObj.globalAttentionLayers !== undefined || kvCacheType === "swa") {
+    globalAttentionLayers = assertIntInRange(
+      rawObj.globalAttentionLayers,
       "globalAttentionLayers",
       0,
       layers,
     );
-    slidingWindowTokens = assertPositiveInt(
-      config.slidingWindowTokens,
+  }
+
+  let slidingWindowTokens: number | undefined;
+  if (rawObj.slidingWindowTokens !== undefined || kvCacheType === "swa") {
+    slidingWindowTokens = assertIntInRange(
+      rawObj.slidingWindowTokens,
       "slidingWindowTokens",
       64,
-      nativeContext,
+      10_000_000,
     );
   }
 
   let attentionLayers: number | undefined;
-  if (kvCacheType === "hybrid") {
-    attentionLayers = assertPositiveInt(
-      config.attentionLayers,
+  if (rawObj.attentionLayers !== undefined || kvCacheType === "hybrid") {
+    attentionLayers = assertIntInRange(
+      rawObj.attentionLayers,
       "attentionLayers",
       1,
       layers,
     );
   }
 
+  // Validate ALL supplied vision fields even if visionMmprojGiB is omitted or 0.
+  const visionMmprojGiB =
+    rawObj.visionMmprojGiB !== undefined
+      ? assertFiniteNonNegative(rawObj.visionMmprojGiB, "visionMmprojGiB", 64)
+      : undefined;
+  const visionActivationGiB =
+    rawObj.visionActivationGiB !== undefined
+      ? assertFiniteNonNegative(rawObj.visionActivationGiB, "visionActivationGiB", 32)
+      : undefined;
+  const tokensPerImage =
+    rawObj.tokensPerImage !== undefined
+      ? assertIntInRange(rawObj.tokensPerImage, "tokensPerImage", 0, 65536)
+      : undefined;
+
   let vision: ModelSpec["vision"];
-  if (config.visionMmprojGiB !== undefined) {
-    if (
-      typeof config.visionMmprojGiB !== "number" ||
-      !Number.isFinite(config.visionMmprojGiB) ||
-      config.visionMmprojGiB < 0 ||
-      config.visionMmprojGiB > 64
-    ) {
-      throw new ValidationError(
-        "INVALID_MODEL_CONFIG",
-        "visionMmprojGiB must be a finite number in [0, 64]",
-      );
-    }
-    if (config.visionMmprojGiB > 0) {
-      const visionActivationGiB =
-        config.visionActivationGiB !== undefined
-          ? (() => {
-              if (
-                typeof config.visionActivationGiB !== "number" ||
-                !Number.isFinite(config.visionActivationGiB) ||
-                config.visionActivationGiB < 0 ||
-                config.visionActivationGiB > 32
-              ) {
-                throw new ValidationError(
-                  "INVALID_MODEL_CONFIG",
-                  "visionActivationGiB must be a finite number in [0, 32]",
-                );
-              }
-              return config.visionActivationGiB;
-            })()
-          : 0.25;
-      const tokensPerImage =
-        config.tokensPerImage !== undefined
-          ? assertPositiveInt(config.tokensPerImage, "tokensPerImage", 0, 65536)
-          : 256;
-      vision = {
-        mmprojFileGib: config.visionMmprojGiB,
-        visionActivationGib: visionActivationGiB,
-        tokensPerImage,
-        encoderName: "Custom Vision Encoder (mmproj)",
-      };
-    }
+  if (visionMmprojGiB !== undefined && visionMmprojGiB > 0) {
+    vision = {
+      mmprojFileGib: visionMmprojGiB,
+      visionActivationGib: visionActivationGiB ?? 0.25,
+      tokensPerImage: tokensPerImage ?? 256,
+      encoderName: "Custom Vision Encoder (mmproj)",
+    };
   }
 
   const isMoE = activeParamsB < totalParamsB - 0.05;
-  const customName =
-    typeof config.name === "string" && config.name.trim().length > 0
-      ? config.name.trim().slice(0, 120)
-      : isMoE
-        ? `Custom ${totalParamsB}B MoE (${activeParamsB}B active)`
-        : `Custom ${totalParamsB}B Dense Model`;
+  let customName: string;
+  if (rawObj.name !== undefined) {
+    if (typeof rawObj.name !== "string") {
+      throw new ValidationError("INVALID_MODEL_CONFIG", "customModel.name must be a string");
+    }
+    const trimmed = rawObj.name.trim();
+    const len = unicodeCodePointLength(trimmed);
+    if (len < 1 || len > 120) {
+      throw new ValidationError(
+        "INVALID_MODEL_CONFIG",
+        "customModel.name must be a non-empty string of at most 120 characters",
+      );
+    }
+    customName = trimmed;
+  } else {
+    customName = isMoE
+      ? `Custom ${totalParamsB}B MoE (${activeParamsB}B active)`
+      : `Custom ${totalParamsB}B Dense Model`;
+  }
 
   return {
     id: "custom",

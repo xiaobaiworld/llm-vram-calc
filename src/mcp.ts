@@ -7,6 +7,8 @@ import {
   estimateVram,
   findFittingModels,
   KV_QUANT_OPTIONS,
+  MIN_USABLE_RATIO,
+  MIN_VRAM_PER_CARD_GIB,
   QUANT_OPTIONS,
   RUNTIME_PRESETS,
   STARTER_MODELS,
@@ -25,14 +27,8 @@ const SERVER_NAME = "llm-vram-calc";
 const SERVER_VERSION = "0.1.0";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
-const MAX_MCP_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
-
-interface JsonRpcRequest {
-  jsonrpc: "2.0";
-  id?: string | number | null;
-  method: string;
-  params?: Record<string, unknown>;
-}
+export const MAX_MCP_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const MAX_REQUEST_ID_BYTES = 1024;
 
 interface JsonRpcSuccess {
   jsonrpc: "2.0";
@@ -97,7 +93,7 @@ const HARDWARE_JSON_SCHEMA = {
   properties: {
     vramGiB: {
       type: "number",
-      exclusiveMinimum: 0,
+      minimum: MIN_VRAM_PER_CARD_GIB,
       maximum: 16384,
       description: "VRAM per GPU card in GiB, or total unified memory pool when unified=true.",
     },
@@ -115,9 +111,9 @@ const HARDWARE_JSON_SCHEMA = {
     },
     usableRatio: {
       type: "number",
-      exclusiveMinimum: 0,
+      minimum: MIN_USABLE_RATIO,
       maximum: 1,
-      description: "Optional explicit usable memory ratio in (0, 1].",
+      description: "Optional explicit usable memory ratio in [0.1, 1].",
     },
     interconnect: {
       type: "string",
@@ -167,7 +163,7 @@ export const MCP_TOOLS = [
   {
     name: "find_fitting_models",
     description:
-      "Hardware-first reverse finder: evaluate starter open-weight models against a target GPU, multi-GPU rig, or Apple Silicon unified memory pool, select the highest-quality quantization that fits, and return deterministically sorted recommendations.",
+      "Hardware-first reverse finder: evaluate starter open-weight models against a target GPU, multi-GPU rig, or Apple Silicon unified memory pool, select the highest-quality runtime-compatible quantization that fits, and return deterministically sorted recommendations.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -210,7 +206,8 @@ export const MCP_TOOLS = [
         includeVision: { type: "boolean", default: false },
         generatedAt: {
           type: "string",
-          description: "Optional ISO 8601 UTC timestamp override for deterministic reports.",
+          format: "date-time",
+          description: "Optional RFC 3339 date-time timestamp override for deterministic reports.",
         },
       },
     },
@@ -284,6 +281,15 @@ const CUSTOM_MODEL_ALLOWED_KEYS = new Set([
   "attentionLayers",
 ]);
 
+const WIRE_BUDGET_FALLBACK: JsonRpcError = {
+  jsonrpc: "2.0",
+  id: null,
+  error: {
+    code: -32000,
+    message: "Encoded JSON-RPC response exceeds 4 MiB wire budget",
+  },
+};
+
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
@@ -316,36 +322,40 @@ function validateCustomModelObject(raw: unknown): CustomModelConfig {
 }
 
 function makeToolSuccess(
-  id: string | number | null,
+  id: string | number,
   payload: unknown,
-): JsonRpcResponse {
-  const result = {
-    content: [
-      {
-        type: "text",
-        text: JSON.stringify(payload),
-      },
-    ],
-    structuredContent: payload,
-    isError: false,
-  };
-  const response: JsonRpcSuccess = {
+): JsonRpcSuccess {
+  return {
     jsonrpc: "2.0",
     id,
-    result,
+    result: {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(payload),
+        },
+      ],
+      structuredContent: payload,
+      isError: false,
+    },
   };
-  const wireBytes = Buffer.byteLength(`${JSON.stringify(response)}\n`, "utf8");
-  if (wireBytes > MAX_MCP_RESPONSE_BYTES) {
-    return {
-      jsonrpc: "2.0",
-      id,
-      error: {
-        code: -32000,
-        message: "Encoded JSON-RPC response exceeds 4 MiB wire budget",
-      },
-    };
+}
+
+/**
+ * Single final encoder enforcing the 4 MiB wire limit on ALL outgoing JSON-RPC messages
+ * (single responses, errors, and batches). Guarantees any fallback frame is < 1 KiB.
+ */
+export function enforceWireBudget(
+  payload: JsonRpcResponse | JsonRpcResponse[],
+): { payload: JsonRpcResponse | JsonRpcResponse[]; wireLine: string } {
+  const wireLine = `${JSON.stringify(payload)}\n`;
+  if (Buffer.byteLength(wireLine, "utf8") <= MAX_MCP_RESPONSE_BYTES) {
+    return { payload, wireLine };
   }
-  return response;
+  return {
+    payload: WIRE_BUDGET_FALLBACK,
+    wireLine: `${JSON.stringify(WIRE_BUDGET_FALLBACK)}\n`,
+  };
 }
 
 export interface McpServerInstance {
@@ -366,34 +376,127 @@ export function createMcpServer(): McpServerInstance {
       };
     }
 
-    const req = raw as Partial<JsonRpcRequest>;
-    const hasId = Object.prototype.hasOwnProperty.call(req, "id") && req.id !== undefined;
-    const id = hasId ? (req.id as string | number | null) : null;
+    const hasId = Object.prototype.hasOwnProperty.call(raw, "id");
+    let validId: string | number | null = null;
 
-    if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
+    if (hasId) {
+      const rawId = raw.id;
+      const isStr = typeof rawId === "string";
+      const isNum = typeof rawId === "number" && Number.isFinite(rawId);
+      if (!isStr && !isNum) {
+        return {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: "Invalid Request: id must be a string or finite number (null/object/array/boolean IDs are rejected)",
+          },
+        };
+      }
+      if (isStr && Buffer.byteLength(rawId, "utf8") > MAX_REQUEST_ID_BYTES) {
+        return {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: `Invalid Request: id exceeds ${MAX_REQUEST_ID_BYTES}-byte limit`,
+          },
+        };
+      }
+      validId = rawId;
+    }
+
+    if (raw.jsonrpc !== "2.0" || typeof raw.method !== "string" || raw.method.length === 0) {
       return {
         jsonrpc: "2.0",
-        id,
+        id: validId,
         error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" },
       };
     }
 
+    const hasParams = Object.prototype.hasOwnProperty.call(raw, "params") && raw.params !== undefined;
+    if (hasParams) {
+      if (Array.isArray(raw.params)) {
+        if (!hasId) return null;
+        return {
+          jsonrpc: "2.0",
+          id: validId,
+          error: { code: -32602, message: "Invalid params: MCP methods require an object" },
+        };
+      }
+      if (!isPlainObject(raw.params)) {
+        if (!hasId) return null;
+        return {
+          jsonrpc: "2.0",
+          id: validId,
+          error: { code: -32600, message: "Invalid Request: params must be an object" },
+        };
+      }
+    }
+
     // Notifications (no id) must not receive a response.
-    if (!hasId) {
+    if (!hasId || validId === null) {
       return null;
     }
 
-    const params =
-      req.params !== undefined && isPlainObject(req.params) ? req.params : {};
+    const id = validId;
+    const params = hasParams ? (raw.params as Record<string, unknown>) : undefined;
 
-    switch (req.method) {
+    switch (raw.method) {
       case "initialize": {
-        const requestedVersion =
-          typeof params.protocolVersion === "string"
-            ? params.protocolVersion
-            : DEFAULT_PROTOCOL_VERSION;
-        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requestedVersion)
-          ? requestedVersion
+        if (!params) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: initialize requires protocolVersion, capabilities, and clientInfo",
+            },
+          };
+        }
+        const reqVersion = params.protocolVersion;
+        const capabilities = params.capabilities;
+        const clientInfo = params.clientInfo;
+
+        if (typeof reqVersion !== "string" || reqVersion.trim().length === 0) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: initialize requires string protocolVersion",
+            },
+          };
+        }
+        if (!isPlainObject(capabilities)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: initialize requires object capabilities",
+            },
+          };
+        }
+        if (
+          !isPlainObject(clientInfo) ||
+          typeof clientInfo.name !== "string" ||
+          clientInfo.name.trim().length === 0 ||
+          typeof clientInfo.version !== "string" ||
+          clientInfo.version.trim().length === 0
+        ) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: "Invalid params: initialize requires clientInfo { name, version }",
+            },
+          };
+        }
+
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(reqVersion)
+          ? reqVersion
           : DEFAULT_PROTOCOL_VERSION;
         negotiatedProtocolVersion = protocolVersion;
         return {
@@ -431,6 +534,13 @@ export function createMcpServer(): McpServerInstance {
       }
 
       case "tools/call": {
+        if (!params) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32602, message: "Missing required parameter: name" },
+          };
+        }
         const toolName = params.name;
         if (typeof toolName !== "string" || toolName.trim().length === 0) {
           return {
@@ -551,7 +661,7 @@ export function createMcpServer(): McpServerInstance {
         return {
           jsonrpc: "2.0",
           id,
-          error: { code: -32601, message: `Method not found: ${req.method}` },
+          error: { code: -32601, message: `Method not found: ${raw.method}` },
         };
       }
     }
@@ -589,21 +699,14 @@ export function createMcpServer(): McpServerInstance {
       if (responses.length === 0) {
         return null;
       }
-      const batchWireBytes = Buffer.byteLength(`${JSON.stringify(responses)}\n`, "utf8");
-      if (batchWireBytes > MAX_MCP_RESPONSE_BYTES) {
-        return {
-          jsonrpc: "2.0",
-          id: null,
-          error: {
-            code: -32000,
-            message: "Encoded JSON-RPC batch response exceeds 4 MiB wire budget",
-          },
-        };
-      }
-      return responses;
+      return enforceWireBudget(responses).payload;
     }
 
-    return handleMessage(parsed);
+    const single = handleMessage(parsed);
+    if (single === null) {
+      return null;
+    }
+    return enforceWireBudget(single).payload;
   };
 
   return {
@@ -616,7 +719,9 @@ export function createMcpServer(): McpServerInstance {
 const defaultServer = createMcpServer();
 
 export function handleJsonRpcMessage(raw: unknown): JsonRpcResponse | null {
-  return defaultServer.handleMessage(raw);
+  const res = defaultServer.handleMessage(raw);
+  if (res === null) return null;
+  return enforceWireBudget(res).payload as JsonRpcResponse;
 }
 
 export function startStdioServer(): void {
@@ -641,13 +746,13 @@ export function startStdioServer(): void {
         id: null,
         error: { code: -32700, message: "Parse error" },
       };
-      process.stdout.write(`${JSON.stringify(parseErr)}\n`);
+      process.stdout.write(enforceWireBudget(parseErr).wireLine);
       return;
     }
 
     const response = server.handlePayload(parsed);
     if (response !== null) {
-      process.stdout.write(`${JSON.stringify(response)}\n`);
+      process.stdout.write(enforceWireBudget(response).wireLine);
     }
   });
 }
@@ -664,5 +769,11 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE") {
+      process.exit(0);
+    }
+    throw err;
+  });
   startStdioServer();
 }

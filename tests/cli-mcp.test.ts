@@ -180,7 +180,11 @@ describe("Local Stdio MCP Server (src/mcp.ts)", () => {
       jsonrpc: "2.0",
       id: 1,
       method: "initialize",
-      params: { protocolVersion: "2025-03-26" },
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "1.0.0" },
+      },
     }) as { result: { protocolVersion: string; serverInfo: { name: string } } };
     assert.equal(init.result.protocolVersion, "2025-03-26");
     assert.equal(init.result.serverInfo.name, "llm-vram-calc");
@@ -314,7 +318,11 @@ describe("Local Stdio MCP Server (src/mcp.ts)", () => {
       jsonrpc: "2.0",
       id: 1,
       method: "initialize",
-      params: { protocolVersion: "2025-06-18" },
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "1.0.0" },
+      },
     });
     const batchErr = server202506.handlePayload([
       { jsonrpc: "2.0", id: 2, method: "ping" },
@@ -331,7 +339,11 @@ describe("Local Stdio MCP Server (src/mcp.ts)", () => {
           jsonrpc: "2.0",
           id: 1,
           method: "initialize",
-          params: { protocolVersion: "2025-03-26" },
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "test-client", version: "1.0.0" },
+          },
         }),
         JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
         JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),

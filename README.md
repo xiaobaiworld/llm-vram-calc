@@ -126,14 +126,23 @@ console.log(validateSizingReport(report).valid); // true
 
 ## Starter Model Catalog (12 HF-Verified Models)
 
-`llm-vram-calc` ships a compact starter catalog of 12 Hugging Face `config.json`-verified open-weight models (`llama-3.3-70b`, `llama-3.1-8b`, `qwen-3-32b`, `qwen-3-30b-a3b`, `qwen2.5-vl-7b`, `deepseek-r1-distill-qwen-32b`, `gemma-3-27b`, `mistral-small-3.1-24b`, `phi-4-14b`, `qwq-32b`, `gpt-oss-20b`, `gpt-oss-120b`), plus full support for arbitrary `customModel` specifications (`paramsB`, `activeParamsB`, `nLayers`, `nHeads`, `nKvHeads`, `headDim`, `nativeContext`, `visionMmprojGiB`, `kvCacheType`, `defaultQuant`).
+`llm-vram-calc` ships a compact starter catalog of 12 open-weight models (`llama-3.3-70b`, `llama-3.1-8b`, `qwen-3-32b`, `qwen-3-30b-a3b`, `qwen2.5-vl-7b`, `deepseek-r1-distill-qwen-32b`, `gemma-3-27b`, `mistral-small-3.1-24b`, `phi-4-14b`, `qwq-32b`, `gpt-oss-20b`, `gpt-oss-120b`), plus full support for arbitrary `customModel` specifications (`paramsB`, `activeParamsB`, `nLayers`, `nHeads`, `nKvHeads`, `headDim`, `nativeContext`, `visionMmprojGiB`, `kvCacheType`, `defaultQuant`).
+
+### Methodology, Fit Thresholds & Scope
+
+- **Shared core equations**: Weight sizing, GQA/MLA/SWA/hybrid KV cache sizing, runtime overhead presets, and multi-GPU capacity reserves share the same core equations as `vram.shellnav.com`.
+- **Distinct behavior in this package**:
+  - `qwen-3-32b` uses its official `32768` native context window (`131072` requires YaRN scaling).
+  - Forward `estimateVram` marks `comfortable` at `>= 15%` headroom and `tight` at `0%..15%`; reverse `findFittingModels` marks `comfortable` at `>= 0.8 GiB && >= 12%` headroom and filters every candidate & fallback by runtime and hardware compatibility.
+  - `requiredGpus` searches candidate GPU counts `1..64` using exact multi-GPU reserves at each step, and returns `null` when unified memory cannot fit or `> 64` discrete GPUs would be required.
+  - Structural report validation (`validateSizingReport`) enforces Draft-07 schema rules (calendar-aware RFC 3339 `date-time`, Unicode code point lengths, `additionalProperties: false`) plus three semantic invariants (`activeParamsB <= totalParamsB`, `unified => gpuCount === 1`, `fitsInMemory === (headroomGiB >= 0)`). Structural validity does not re-verify all arithmetic formulas.
 
 ## Local `stdio` MCP Server
 
-`llm-vram-calc` includes a 100% local, zero-network, zero-disk-write JSON-RPC 2.0 `stdio` MCP server exposing 3 tools:
+`llm-vram-calc` includes a 100% local, zero-network, zero-disk-write JSON-RPC 2.0 `stdio` MCP server (`llm-vram-calc mcp` or `llm-vram-calc-mcp`) exposing 3 tools:
 
 - `estimate_vram` — Compute weights, KV cache, runtime overhead, vision mmproj, runtime compatibility, and optional hardware fit verdict for starter or custom models.
-- `find_fitting_models` — Rank starter models against target hardware with deterministic sorting and automatic Ollama FP8→Q8_0 KV normalization.
+- `find_fitting_models` — Rank runtime- and hardware-compatible starter models against target hardware with deterministic sorting and explicit KV normalization (`ollama` FP8→Q8_0, `vllm`/`trt` GGML Q8_0/Q4_0→FP8).
 - `build_sizing_report` — Emit a SchemaStore-conformant `*.vram-report.json` document (`schemaVersion: "1.0.0"`).
 
 ### MCP Client Configuration
@@ -179,7 +188,7 @@ Sizing reports (`*.vram-report.json`, `vram-sizing-report.json`) conform to JSON
 
 - Zero runtime dependencies (`"dependencies": {}`).
 - Zero outbound network requests and zero telemetry.
-- Local MCP server performs zero disk writes and enforces strict JSON-RPC parameter validation (`-32602` on invalid params, `-32601` on unknown method/tool).
+- Local MCP server performs zero disk writes, validates JSON-RPC envelopes and required `initialize` fields, enforces a 4 MiB wire limit across all outgoing frames (and a 1,024-byte request `id` limit), and returns `-32602` on invalid params, `-32601` on unknown method/tool, and `-32600` on malformed envelopes.
 - See [`PRIVACY.md`](./PRIVACY.md) and [`SECURITY.md`](./SECURITY.md).
 
 ## License

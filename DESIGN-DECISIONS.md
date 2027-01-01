@@ -4,16 +4,12 @@ This document records the core architectural, mathematical, and protocol decisio
 
 ---
 
-## DD-001: Exact Formula Parity with `vram.shellnav.com` (`vram-calculator`)
+## DD-001: Shared Core Equation Parity with `vram.shellnav.com` & Scoped Divergences
 
-- **Date**: 2027-01-01
+- **Date**: 2027-01-01 (Updated after R1 audit)
 - **Status**: Accepted & Verified
-- **Problem**: Users moving between the web UI (`vram.shellnav.com`), CLI pipelines, and local MCP agents expect identical GiB numbers, headroom percentages, and hardware capacity calculations.
-- **Options Considered**:
-  1. Simplified rule-of-thumb approximations (`params * bpw / 8 * 1.2`).
-  2. Exact binary GiB (`1024^3`) weight, GGML block-scaled KV cache (`34/32` for `q8_0`, `18/32` for `q4_0`), SWA/MLA/hybrid KV formulas, verified MXFP4 artifact overrides (`gpt-oss-20b` = `12.85 GiB`, `gpt-oss-120b` = `60.88 GiB`), Apple Silicon 75% wired cap, and Multi-GPU PCIe/NVLink/RDMA communicator + sharding reserves (`2%` per extra card capped at `10%`).
-- **Decision**: **Option 2**.
-- **Rationale**: Eliminates drift between web UI and CLI/MCP outputs and prevents OOM surprises on tight configurations (e.g. `llama-3.3-70b` Q4_K_M on `2× 24 GiB` PCIe = `44.71 GiB` vs `46.49 GiB` usable).
+- **Problem**: Users moving between the web UI (`vram.shellnav.com`), CLI pipelines, and local MCP agents expect identical core memory sizing equations, while the standalone micro-package also requires strict contract guarantees (nullable `requiredGpus`, runtime-eligible reverse finder, official `qwen-3-32b` native context `32768`, and extra `bf16`/`q4_0`/`q2_k` weight quantizations).
+- **Decision**: Maintain exact equation parity on the shared memory breakdown and multi-GPU capacity formulas (binary GiB `1024^3`, GGML block scales `34/32` and `18/32`, SWA/MLA/hybrid KV formulas, verified MXFP4 Ollama artifacts `12.85` / `60.88 GiB`, Apple Silicon `0.75` wired cap, and PCIe/NVLink/RDMA communicator + sharding reserves), while explicitly documenting package-specific improvements (`requiredGpus` iterative reserve search with `null`, strict runtime/hardware filtering in `findFittingModels`, and `qwen-3-32b` native context `32768`).
 - **Reopen Trigger**: Only if upstream `vram-calculator` updates calibrated bpw constants or runtime reserve ratios based on new empirical benchmark data.
 
 ---
@@ -23,66 +19,53 @@ This document records the core architectural, mathematical, and protocol decisio
 - **Date**: 2027-01-01
 - **Status**: Accepted & Verified
 - **Problem**: Balance out-of-the-box developer ergonomics with package size (`< 64 KiB` tarball) and open-core product boundaries.
-- **Options Considered**:
-  1. Ship the entire 43+ model web catalog, hardware pricing tables, and SEO comparison data.
-  2. Ship zero built-in models (custom parameters only).
-  3. Ship 12 flagship HF-verified models spanning dense, MoE, SWA, multimodal vision (`mmproj`), and native MXFP4, plus full arbitrary `customModel` support.
-- **Decision**: **Option 3**.
-- **Rationale**: Covers all architecture codepaths (`gqa`, `swa`, MoE, `vision`, `textParamsB`, native `mxfp4`) while keeping the npm tarball minimal and leaving commercial UI/comparison datasets in `vram.shellnav.com`.
+- **Decision**: Ship 12 flagship open-weight models spanning dense, MoE, SWA, multimodal vision (`mmproj`), and native MXFP4, plus full arbitrary `customModel` support (`paramsB`, `activeParamsB`, `nLayers`, `nHeads`, `nKvHeads`, `headDim`, `nativeContext`, `visionMmprojGiB`, `kvCacheType`, `defaultQuant`).
 - **Reopen Trigger**: When major flagship open-weight model families supersede current starter defaults.
 
 ---
 
-## DD-003: Strict Runtime & KV Precision Compatibility Gating
+## DD-003: Single Shared Runtime & Hardware Eligibility Gate Across Estimator and Finder
 
-- **Date**: 2027-01-01
+- **Date**: 2027-01-01 (Updated after R1 audit P0-01)
 - **Status**: Accepted & Verified
-- **Problem**: Silently substituting `fp8` KV (`1.0 B/elem`) for GGML `q8_0` (`1.0625 B/elem`) on Ollama/`llama.cpp`, or ignoring unsupported GGML KV types on vLLM, can turn a tight fit into a runtime OOM.
+- **Problem**: Allowing `findFittingModels` to pick GGUF K-quants on `vllm`/`trt`, `nvfp4` on `ollama`, or unnormalized `q4_0`/`q8_0` KV on `vllm`/`trt` produced recommendations contradicted by `estimateVram`.
 - **Decision**:
-  1. `estimateVram` preserves exact mathematical computation for the requested `kvQuant` while surfacing explicit `runtimeCompatibility` flags (`quantCompatible`, `kvCacheCompatible`, `supported`, `suggestedKvQuant`) and warning codes.
-  2. `findFittingModels` normalizes `kvQuant: "fp8"` to `"q8_0"` when `runtime === "ollama"` before computing fit tiers and records `kvNormalizedFromFp8: true` plus an explicit warning.
-- **Reopen Trigger**: If Ollama or `llama.cpp` adds native `1.0 B/elem` FP8 KV cache support or vLLM adds native GGML block KV support.
+  1. Share `evaluateRuntimeCompatibility` across `estimateVram`, `buildSizingReport`, and `findFittingModels`.
+  2. In `findFittingModels`, explicitly normalize unsupported KV precision before ranking (`ollama` `fp8` → `q8_0`; `vllm`/`trt` `q8_0`/`q4_0` → `fp8`) with a clear warning, filter EVERY quant ladder and fallback candidate by runtime & hardware compatibility, and re-verify every positive recommendation.
+- **Reopen Trigger**: If Ollama/`llama.cpp` adds native `1.0 B/elem` FP8 KV cache or vLLM adds native GGML block KV support.
 
 ---
 
-## DD-004: Zero-Dependency Runtime Structural Validator Paired with Draft-07 SchemaStore Schema
+## DD-004: Iterative Multi-GPU `requiredGpus` Search & Nullable Infeasible Representation
 
-- **Date**: 2027-01-01
+- **Date**: 2027-01-01 (Added after R1 audit P0-02 & P1-03)
 - **Status**: Accepted & Verified
-- **Problem**: `llm-vram-calc validate-report <path>` must strictly validate `*.vram-report.json` files at runtime without pulling `ajv` into production `"dependencies"`.
-- **Options Considered**:
-  1. Add `ajv` and `ajv-formats` to runtime `dependencies`.
-  2. Implement a pure TypeScript zero-dependency validator (`src/validator.ts`) enforcing every Draft-07 schema constraint + semantic invariants, and cross-verify parity against `ajv` + `ajv-formats` in `devDependencies` tests.
-- **Decision**: **Option 2**.
-- **Rationale**: Preserves `"dependencies": {}`, keeps install/pack size tiny, and guarantees runtime validation never diverges from `schemas/vram-sizing-report.schema.json` via dual-validator test assertions.
+- **Problem**: Linearly extrapolating GPU count from existing average usable memory per GPU understated card count when extra cards add incremental communicator and sharding reserves (e.g. 69.47 GiB on 24 GiB PCIe needs 4 cards, not 3); emitting values > 64 or `Infinity` violated report schema bounds.
+- **Decision**: Iterate candidate discrete counts `n = 1..64` calling `calculateMultiGpuCapacity` at each `n` with the exact same per-card VRAM, interconnect, and `usableRatio`, returning the smallest `n` where `effectiveUsableGiB(n) >= totalVramGiB`. Keep unified memory (UMA) distinct (`1` if it fits, else `null`), and return `null` (with an explicit warning) when >64 discrete GPUs would be required. Represent `requiredGpus` as `["integer", "null"]` (`1..64`) in the Draft-07 schema.
+- **Reopen Trigger**: If single-cluster multi-node sizing expands beyond 64 GPUs.
+
+---
+
+## DD-005: Zero-Dependency Runtime Structural Validator Paired with Draft-07 SchemaStore Schema
+
+- **Date**: 2027-01-01 (Updated after R1 audit P1-03 & P1-04)
+- **Status**: Accepted & Verified
+- **Problem**: `validate-report <path>` must validate `*.vram-report.json` with zero runtime dependencies while matching JSON Schema Draft-07 (`ajv` + `ajv-formats`) on calendar-aware RFC 3339 `date-time`, Unicode code point lengths, and numeric boundaries.
+- **Decision**:
+  1. Share one calendar-aware RFC 3339 validator (`isValidRfc3339DateTime`) and Unicode code point counter (`unicodeCodePointLength`) across `buildSizingReport` and `validateSizingReport`.
+  2. Enforce representable hardware bounds (`vramGiB >= 0.25`, `usableRatio >= 0.1`) and never round a small negative memory deficit up to `0` so `fitsInMemory === (headroomGiB >= 0)` always holds across producer, Ajv Draft-07, and `validateSizingReport`.
+  3. Document clearly that `validateSizingReport` adds three semantic invariants (`activeParamsB <= totalParamsB`, `unified => gpuCount === 1`, `fitsInMemory === (headroomGiB >= 0)`) on top of Draft-07 structural validation, and does not re-verify all arithmetic equations.
 - **Reopen Trigger**: If the report schema grows complex recursive combinators where hand-maintained parity becomes error-prone.
 
 ---
 
-## DD-005: JSON Schema Draft-07 & File Match Convention (`*.vram-report.json`)
+## DD-006: Strict Pre-Default Validation, Envelope Hardening & Final Wire Budget Encoder
 
-- **Date**: 2027-01-01
+- **Date**: 2027-01-01 (Updated after R1 audit P1-05, P1-06, P1-07)
 - **Status**: Accepted & Verified
-- **Problem**: Ensure compatibility with SchemaStore catalog submission guidelines (mirroring `SchemaStore/schemastore#7163`).
-- **Decision**: Author `schemas/vram-sizing-report.schema.json` strictly in JSON Schema Draft-07 (`http://json-schema.org/draft-07/schema#`), using `definitions`, `additionalProperties: false` on every object, explicit enums/bounds, `format: "date-time"`, valid `$id`, and validated `examples`.
-- **Reopen Trigger**: If a breaking schema v2.0.0 is introduced.
-
----
-
-## DD-006: Clean Negative-Zero Normalization & Strict Non-Finite Rejection
-
-- **Date**: 2027-01-01
-- **Status**: Accepted & Verified
-- **Problem**: Floating-point rounding near zero (e.g. `-0.0001` formatted to 1 decimal place) emits `"-0.0%"` in JS; permissive `|| fallback` coercions silently hide `NaN`, `Infinity`, or `<= 0` VRAM inputs.
-- **Decision**: Route all rounded numeric outputs and formatters through `normalizeZero`, and strictly throw `ValidationError` (mapped to JSON-RPC `-32602` in MCP and exit code `1` in CLI) on any `NaN`, `Infinity`, `<= 0`, or non-finite numeric input.
-- **Reopen Trigger**: None; permanent safety invariant.
-
----
-
-## DD-007: Local `stdio` MCP Server Error Semantics (`-32602` / `-32601`)
-
-- **Date**: 2027-01-01
-- **Status**: Accepted & Verified
-- **Problem**: MCP hosts rely on clean JSON-RPC 2.0 responses over `stdout` with no diagnostic logs leaking onto `stdout` and unambiguous error codes.
-- **Decision**: Return `-32601` for unknown methods AND unknown tool names, `-32602` for invalid or unexpected tool parameters, `-32600` for malformed JSON-RPC envelopes (or batch arrays under protocol `2025-06-18`), and `-32700` for invalid JSON lines; perform zero network calls and zero disk writes.
-- **Reopen Trigger**: When future MCP protocol revisions introduce mandatory new capability handshakes.
+- **Problem**: JS nullish coalescing (`??`) swallowed explicit `null` arguments, `Boolean("false")` coerced strings to `true`, non-string `quant` objects threw `TypeError` (`-32603`), invalid JSON-RPC IDs (`null`, objects) were echoed, and oversized request IDs bypassed the 4 MiB wire budget.
+- **Decision**:
+  1. Validate all supplied fields (including inactive architecture/vision branches and unknown keys) strictly before applying defaults or type assertions; throw `ValidationError` mapped to `-32602`.
+  2. Enforce strict JSON-RPC 2.0 / MCP envelope validation: `id` must be a string (`<= 1,024` UTF-8 bytes) or finite number (reject `null`, boolean, object, array IDs with `-32600` and `id: null`), reject non-object `params`, and validate required `initialize` fields (`protocolVersion`, `capabilities`, `clientInfo.{name, version}`).
+  3. Enforce the 4 MiB UTF-8 byte ceiling at the single final wire encoder (`enforceWireBudget`) covering every outgoing response, error, and batch, with a fixed `< 1 KiB` fallback frame.
+- **Reopen Trigger**: When future MCP protocol revisions change envelope or lifecycle requirements.

@@ -50,7 +50,7 @@
   },
   "bin": {
     "llm-vram-calc": "./bin/llm-vram-calc.js",
-    "llm-vram-calc-mcp": "./dist/mcp.js"
+    "llm-vram-calc-mcp": "./bin/llm-vram-calc-mcp.js"
   },
   "files": [
     "bin",
@@ -66,9 +66,10 @@
   "scripts": {
     "clean": "rm -rf dist dist-test",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "build": "rm -rf dist && tsc && chmod +x bin/llm-vram-calc.js dist/mcp.js dist/cli.js",
+    "build": "rm -rf dist && tsc && chmod +x bin/llm-vram-calc.js bin/llm-vram-calc-mcp.js dist/mcp.js dist/cli.js",
+    "prepack": "npm run build",
     "test": "npm run build && rm -rf dist-test && tsc -p tsconfig.test.json && node --test dist-test/tests/*.test.js",
-    "pack:check": "node -e 'const { execSync } = require(\"node:child_process\"); const deps = JSON.parse(execSync(\"npm ls --omit=dev --json\", { encoding: \"utf8\" })).dependencies || {}; if (Object.keys(deps).length !== 0) { throw new Error(\"Expected 0 runtime dependencies\"); } const [pkg] = JSON.parse(execSync(\"npm pack --dry-run --json\", { encoding: \"utf8\" })); const paths = pkg.files.map((f) => f.path).sort(); const allowed = (p) => p === \"LICENSE\" || p === \"README.md\" || p === \"PRIVACY.md\" || p === \"SECURITY.md\" || p === \"package.json\" || p === \"bin/llm-vram-calc.js\" || p === \"schemas/vram-sizing-report.schema.json\" || p === \"examples/sample.vram-report.json\" || (p.startsWith(\"dist/\") && (p.endsWith(\".js\") || p.endsWith(\".d.ts\"))); const bad = paths.filter((p) => !allowed(p)); if (bad.length > 0) { throw new Error(\"Unexpected files in tarball: \" + bad.join(\", \")); } if (pkg.size > 65536) { throw new Error(\"Tarball exceeds 64 KiB budget: \" + pkg.size); } console.log(JSON.stringify({ name: pkg.name, version: pkg.version, size: pkg.size, unpackedSize: pkg.unpackedSize, entryCount: pkg.entryCount, runtimeDeps: 0 }));'"
+    "pack:check": "node -e 'const { execSync } = require(\"node:child_process\"); const deps = JSON.parse(execSync(\"npm ls --omit=dev --json\", { encoding: \"utf8\" })).dependencies || {}; if (Object.keys(deps).length !== 0) { throw new Error(\"Expected 0 runtime dependencies\"); } const [pkg] = JSON.parse(execSync(\"npm pack --dry-run --json --ignore-scripts\", { encoding: \"utf8\" })); const paths = pkg.files.map((f) => f.path).sort(); const pathSet = new Set(paths); const required = [\"LICENSE\", \"README.md\", \"PRIVACY.md\", \"SECURITY.md\", \"package.json\", \"bin/llm-vram-calc.js\", \"bin/llm-vram-calc-mcp.js\", \"dist/index.js\", \"dist/index.d.ts\", \"dist/mcp.js\", \"dist/mcp.d.ts\", \"dist/cli.js\", \"schemas/vram-sizing-report.schema.json\", \"examples/sample.vram-report.json\"]; const missing = required.filter((p) => !pathSet.has(p)); if (missing.length > 0) { throw new Error(\"Missing required files in tarball (run npm run build first): \" + missing.join(\", \")); } const allowed = (p) => p === \"LICENSE\" || p === \"README.md\" || p === \"PRIVACY.md\" || p === \"SECURITY.md\" || p === \"package.json\" || p === \"bin/llm-vram-calc.js\" || p === \"bin/llm-vram-calc-mcp.js\" || p === \"schemas/vram-sizing-report.schema.json\" || p === \"examples/sample.vram-report.json\" || (p.startsWith(\"dist/\") && (p.endsWith(\".js\") || p.endsWith(\".d.ts\"))); const bad = paths.filter((p) => !allowed(p)); if (bad.length > 0) { throw new Error(\"Unexpected files in tarball: \" + bad.join(\", \")); } if (pkg.size > 65536) { throw new Error(\"Tarball exceeds 64 KiB budget: \" + pkg.size); } console.log(JSON.stringify({ name: pkg.name, version: pkg.version, size: pkg.size, unpackedSize: pkg.unpackedSize, entryCount: pkg.entryCount, runtimeDeps: 0 }));'"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

@@ -36,7 +36,8 @@ export type ReverseFitTier =
   | "tight"
   | "exceeds_native_context"
   | "offload"
-  | "wont_fit";
+  | "wont_fit"
+  | "unsupported";
 
 export type KvCacheArchitecture = "gqa" | "mla" | "swa" | "hybrid";
 
@@ -255,7 +256,8 @@ export interface HardwareEvaluation {
   verdictLabel: string;
   headroomGiB: number;
   headroomPct: number;
-  requiredGpus: number;
+  /** Minimum number of identical GPUs (1..64) required to fit after multi-GPU reserves, or null if infeasible on UMA or >64 GPUs. */
+  requiredGpus: number | null;
   estimatedTokPerSec: number;
   aggregateTokPerSec: number;
   effectiveBandwidthGBs: number;
@@ -317,7 +319,7 @@ export interface FitModelResult {
   activeParamsB: number;
   isMoE: boolean;
   nativeContext: number;
-  recommendedQuant: QuantId;
+  recommendedQuant: QuantId | null;
   recommendedQuantLabel: string;
   totalVramGiB: number;
   headroomGiB: number;
@@ -339,6 +341,7 @@ export interface FindFittingModelsResult {
     contextLength: number;
     requestedKvQuant: KvQuantId;
     effectiveKvQuant: KvQuantId;
+    kvNormalized: boolean;
     kvNormalizedFromFp8: boolean;
     runtime: RuntimeId;
     useCase: "all" | ModelUseCase;
@@ -351,6 +354,7 @@ export interface FindFittingModelsResult {
     exceedsNativeContext: number;
     offload: number;
     wontFit: number;
+    unsupported: number;
   };
   matches: FitModelResult[];
   warnings: string[];
@@ -421,7 +425,7 @@ export interface VramSizingReport {
     fitsInMemory: boolean;
     headroomGiB: number;
     headroomPct: number;
-    requiredGpus: number;
+    requiredGpus: number | null;
     estimatedTokPerSec: number;
     aggregateTokPerSec: number;
     runtimeCompatible: boolean;
